@@ -3035,6 +3035,8 @@ sub sb_matterircd_dm_topic {
     if ($win_item->{type} eq 'QUERY') {
         my $topic = get_cached_dm_topic($server, $win_item->{name});
         if (length($topic)) {
+            $topic = hex_to_ansi($topic);
+            $topic = strikethrough_to_ansi($topic);
             $topic =~ s/%/%%/g;
             # Prepend a leading space to separate from the window/server info
             return $item->default_handler($get_size_only, " $topic", '', 1);
@@ -3073,6 +3075,8 @@ sub check_action_topic_change {
     }
 
     if (defined $topic) {
+        $topic = hex_to_ansi($topic);
+        $topic = strikethrough_to_ansi($topic);
         my $my_nick = $server->{nick} // '';
         my $target_key = (lc($target) eq lc($my_nick)) ? lc($nick) : lc($target);
 
@@ -3084,45 +3088,82 @@ Irssi::signal_add('message irc action', 'check_action_topic_change');
 Irssi::signal_add('message irc notice', 'check_action_topic_change');
 Irssi::signal_add('message private',    'check_action_topic_change');
 
-Irssi::signal_add('event topic', sub {
+Irssi::signal_add_first('event topic', sub {
     my ($server, $data, $nick, $address) = @_;
 
     return unless chatnet_enabled($server);
 
-    my ($target, $topic);
-    if ($data =~ /^(\S+)\s+:(.*)$/s) {
-        ($target, $topic) = ($1, $2);
-    } elsif ($data =~ /^(\S+)\s+(.*)$/s) {
-        ($target, $topic) = ($1, $2);
+    my ($target, $sep, $topic);
+    if ($data =~ /^(\S+)(\s+:)(.*)$/s) {
+        ($target, $sep, $topic) = ($1, $2, $3);
+    } elsif ($data =~ /^(\S+)(\s+)(.*)$/s) {
+        ($target, $sep, $topic) = ($1, $2, $3);
     } else {
         return;
     }
 
-    return if substr($target, 0, 1) eq '#';
+    my $orig_topic = $topic;
+    $topic = hex_to_ansi($topic);
+    $topic = strikethrough_to_ansi($topic);
 
-    $topic =~ s/^://;
+    if (substr($target, 0, 1) eq '#') {
+        if ($topic ne $orig_topic) {
+            Irssi::signal_continue($server, "${target}${sep}${topic}", $nick, $address);
+        }
+        return;
+    }
+
+    my $dm_topic = $topic;
+    $dm_topic =~ s/^://;
     my $my_nick = $server->{nick} // '';
     my $target_key = (lc($target) eq lc($my_nick)) ? lc($nick) : lc($target);
 
-    set_cached_dm_topic($server, $target_key, $topic);
+    set_cached_dm_topic($server, $target_key, $dm_topic);
     Irssi::statusbar_items_redraw('matterircd_dm_topic');
+
+    if ($topic ne $orig_topic) {
+        Irssi::signal_continue($server, "${target}${sep}${topic}", $nick, $address);
+    }
 });
 
-Irssi::signal_add('event 332', sub {
+Irssi::signal_add_first('event 332', sub {
     my ($server, $data) = @_;
 
     return unless chatnet_enabled($server);
 
-    my ($me, $target, $topic) = split(/\s+/, $data, 3);
-    return unless $target && defined $topic;
-    return if substr($target, 0, 1) eq '#';
+    my ($me, $target, $sep, $topic);
+    if ($data =~ /^(\S+\s+)(\S+)(\s+:)(.*)$/s) {
+        ($me, $target, $sep, $topic) = ($1, $2, $3, $4);
+    } elsif ($data =~ /^(\S+\s+)(\S+)(\s+)(.*)$/s) {
+        ($me, $target, $sep, $topic) = ($1, $2, $3, $4);
+    } else {
+        return;
+    }
 
-    $topic =~ s/^://;
+    my $orig_topic = $topic;
+    $topic = hex_to_ansi($topic);
+    $topic = strikethrough_to_ansi($topic);
+
+    if (substr($target, 0, 1) eq '#') {
+        if ($topic ne $orig_topic) {
+            Irssi::signal_continue($server, "${me}${target}${sep}${topic}");
+        }
+        return;
+    }
+
+    my $dm_topic = $topic;
+    $dm_topic =~ s/^://;
     my $my_nick = $server->{nick} // '';
-    my $target_key = (lc($target) eq lc($my_nick)) ? lc($me) : lc($target);
+    my $me_nick = $me;
+    $me_nick =~ s/\s+$//;
+    my $target_key = (lc($target) eq lc($my_nick)) ? lc($me_nick) : lc($target);
 
-    set_cached_dm_topic($server, $target_key, $topic);
+    set_cached_dm_topic($server, $target_key, $dm_topic);
     Irssi::statusbar_items_redraw('matterircd_dm_topic');
+
+    if ($topic ne $orig_topic) {
+        Irssi::signal_continue($server, "${me}${target}${sep}${topic}");
+    }
 });
 
 Irssi::signal_add('window item changed', sub { Irssi::statusbar_items_redraw('matterircd_dm_topic'); });
