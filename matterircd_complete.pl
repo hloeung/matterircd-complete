@@ -3075,8 +3075,6 @@ sub check_action_topic_change {
     }
 
     if (defined $topic) {
-        $topic = hex_to_ansi($topic);
-        $topic = strikethrough_to_ansi($topic);
         my $my_nick = $server->{nick} // '';
         my $target_key = (lc($target) eq lc($my_nick)) ? lc($nick) : lc($target);
 
@@ -3088,82 +3086,58 @@ Irssi::signal_add('message irc action', 'check_action_topic_change');
 Irssi::signal_add('message irc notice', 'check_action_topic_change');
 Irssi::signal_add('message private',    'check_action_topic_change');
 
-Irssi::signal_add_first('event topic', sub {
+Irssi::signal_add_first('message topic', sub {
+    my ($server, $channel, $topic, $nick, $address) = @_;
+
+    return unless chatnet_enabled($server);
+    return unless defined $topic;
+
+    my $orig_topic = $topic;
+    $topic = hex_to_ansi($topic);
+    $topic = strikethrough_to_ansi($topic);
+
+    Irssi::signal_continue($server, $channel, $topic, $nick, $address) if $topic ne $orig_topic;
+});
+
+Irssi::signal_add('event topic', sub {
     my ($server, $data, $nick, $address) = @_;
 
     return unless chatnet_enabled($server);
 
-    my ($target, $sep, $topic);
-    if ($data =~ /^(\S+)(\s+:)(.*)$/s) {
-        ($target, $sep, $topic) = ($1, $2, $3);
-    } elsif ($data =~ /^(\S+)(\s+)(.*)$/s) {
-        ($target, $sep, $topic) = ($1, $2, $3);
+    my ($target, $topic);
+    if ($data =~ /^(\S+)\s+:(.*)$/s) {
+        ($target, $topic) = ($1, $2);
+    } elsif ($data =~ /^(\S+)\s+(.*)$/s) {
+        ($target, $topic) = ($1, $2);
     } else {
         return;
     }
 
-    my $orig_topic = $topic;
-    $topic = hex_to_ansi($topic);
-    $topic = strikethrough_to_ansi($topic);
+    return if substr($target, 0, 1) eq '#';
 
-    if (substr($target, 0, 1) eq '#') {
-        if ($topic ne $orig_topic) {
-            Irssi::signal_continue($server, "${target}${sep}${topic}", $nick, $address);
-        }
-        return;
-    }
-
-    my $dm_topic = $topic;
-    $dm_topic =~ s/^://;
+    $topic =~ s/^://;
     my $my_nick = $server->{nick} // '';
     my $target_key = (lc($target) eq lc($my_nick)) ? lc($nick) : lc($target);
 
-    set_cached_dm_topic($server, $target_key, $dm_topic);
+    set_cached_dm_topic($server, $target_key, $topic);
     Irssi::statusbar_items_redraw('matterircd_dm_topic');
-
-    if ($topic ne $orig_topic) {
-        Irssi::signal_continue($server, "${target}${sep}${topic}", $nick, $address);
-    }
 });
 
-Irssi::signal_add_first('event 332', sub {
+Irssi::signal_add('event 332', sub {
     my ($server, $data) = @_;
 
     return unless chatnet_enabled($server);
 
-    my ($me, $target, $sep, $topic);
-    if ($data =~ /^(\S+\s+)(\S+)(\s+:)(.*)$/s) {
-        ($me, $target, $sep, $topic) = ($1, $2, $3, $4);
-    } elsif ($data =~ /^(\S+\s+)(\S+)(\s+)(.*)$/s) {
-        ($me, $target, $sep, $topic) = ($1, $2, $3, $4);
-    } else {
-        return;
-    }
+    my ($me, $target, $topic) = split(/\s+/, $data, 3);
+    return unless $target && defined $topic;
+    return if substr($target, 0, 1) eq '#';
 
-    my $orig_topic = $topic;
-    $topic = hex_to_ansi($topic);
-    $topic = strikethrough_to_ansi($topic);
-
-    if (substr($target, 0, 1) eq '#') {
-        if ($topic ne $orig_topic) {
-            Irssi::signal_continue($server, "${me}${target}${sep}${topic}");
-        }
-        return;
-    }
-
-    my $dm_topic = $topic;
-    $dm_topic =~ s/^://;
+    $topic =~ s/^://;
     my $my_nick = $server->{nick} // '';
-    my $me_nick = $me;
-    $me_nick =~ s/\s+$//;
-    my $target_key = (lc($target) eq lc($my_nick)) ? lc($me_nick) : lc($target);
+    my $target_key = (lc($target) eq lc($my_nick)) ? lc($me) : lc($target);
 
-    set_cached_dm_topic($server, $target_key, $dm_topic);
+    set_cached_dm_topic($server, $target_key, $topic);
     Irssi::statusbar_items_redraw('matterircd_dm_topic');
-
-    if ($topic ne $orig_topic) {
-        Irssi::signal_continue($server, "${me}${target}${sep}${topic}");
-    }
 });
 
 Irssi::signal_add('window item changed', sub { Irssi::statusbar_items_redraw('matterircd_dm_topic'); });
