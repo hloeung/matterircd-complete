@@ -3169,6 +3169,7 @@ our %whois_supported_keys = (
     'avatar'    => 'photo',
     'directory' => 'directory',
     'email'     => 'email',
+    'phone'     => 'phone',
     'photo'     => 'photo',
     'position'  => 'position',
     'role'      => 'role',
