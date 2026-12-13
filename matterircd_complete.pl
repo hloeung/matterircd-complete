@@ -461,9 +461,10 @@ sub resolve_thread_color {
 # supported bridges: Matrix ($ + 43-char or transparent short prefix),
 # Slack (34-80 char), Mattermost (26-char), Rocket.Chat (17-char),
 # MSTeams (16-char), Google Chat (11-char), Signal/WhatsApp, and legacy 3-hex.
-my $THREAD_ID_RE = qr/\$[0-9A-Za-z\-_\.\+\/]{43}|[0-9a-v]{34,80}|[0-9a-z]{26}|[0-9A-Za-z]{17}|[0-9a-v]{16}|[0-9A-Za-z_-]{11}|\$?[0-9A-Za-z\-_\.\+\/]{2,43}…?/;
+my $THREAD_ID_CANONICAL_RE = qr/\$[0-9A-Za-z\-_\.\+\/]{43}|[0-9a-v]{34,80}|[0-9a-z]{26}|[0-9A-Za-z]{17}|[0-9a-v]{16}|[0-9A-Za-z_-]{11}/;
+my $THREAD_ID_RE = qr/(?:$THREAD_ID_CANONICAL_RE|\$?[0-9A-Za-z\-_\.\+\/]{2,80})(?:…)?(?![0-9A-Za-z\-_\.\+\/]|…)/;
 my $THREAD_ID_ANY_RE = qr/$THREAD_ID_RE|[0-9a-f]{3}/;
-my $THREAD_ID_PARTIAL_RE = qr/(?:\$[0-9A-Za-z\-_\.\+\/]{1,43}|[0-9a-v]{44,80}|[0-9A-Za-z\-_\.\+\/]{1,43})…?/;
+my $THREAD_ID_PARTIAL_RE = qr/(?:\$[0-9A-Za-z\-_\.\+\/]{1,43}|[0-9a-v]{44,80}|[0-9A-Za-z\-_\.\+\/]{1,43})(?:…)?/;
 # Quote-in-reply prefix: '>' with optional length modifier (e.g. >5l, >6w, >10c).
 my $QUOTE_MOD_RE = qr/[1-9][0-9]*[lLwWcC]/;
 my $QUOTE_PREFIX_RE = qr/>(?:$QUOTE_MOD_RE)?/;
@@ -924,7 +925,7 @@ sub cmd_message_thread_id_search {
         my $thread_m_style = ($msgthreadid =~ /^[0-9a-f]{3}$/) ? 1 : 0;
         my $insert_id = $msgthreadid;
 
-        if (($len < 25) && ($thread_m_style != 1)) {
+        if (($len > 0) && ($len < 25) && ($thread_m_style != 1)) {
             my $full_len = length($msgthreadid);
             my $target = $wi->{name};
             my @other_ids = grep { $_ ne $msgthreadid } (
@@ -1248,12 +1249,11 @@ sub cache_msgthreadid {
 
     # Mattermost, Matrix, Slack, MSTeams, Google Chat, and Rocket.Chat message/thread IDs.
     if ($msg =~ /(?:\x03(\d{1,2}))?\[(?:$rp_re|[^\]\s\@,\x03]+)?\@\@($THREAD_ID_RE)(?:,(?:\x03(\d{1,2}))?\@\@($THREAD_ID_RE)(?(3)(?:\x03(?:\d{1,2})?)?))?\](?(1)(?:\x0f|\x03(?!\d))?)/) {
-        $srv_thread_color = normalize_mirc_color($1);
-        my $msgthreadid = $2;
+        my ($raw_thread_color, $msgthreadid, $raw_post_color, $msgpostid) = ($1, $2, $3, $4 // '');
         $msgthreadid =~ s/…$//;
-        $srv_post_color = normalize_mirc_color($3);
-        my $msgpostid = $4 ? $4 : '';
         $msgpostid =~ s/…$//;
+        $srv_thread_color = normalize_mirc_color($raw_thread_color);
+        $srv_post_color = normalize_mirc_color($raw_post_color);
 
         if ($msgpostid ne '') {
             push(@msgpost_ids, $msgpostid);
@@ -1268,12 +1268,11 @@ sub cache_msgthreadid {
     }
     # matterircd generated 3-letter hexadecimal replying to threads.
     elsif ($msg =~ /(?:\x03(\d{1,2}))?\[(?:$rp_re)?([0-9a-f]{3})(?:,(?:\x03(\d{1,2}))?([0-9a-f]{3})(?(3)(?:\x03(?:\d{1,2})?)?))?\](?(1)(?:\x0f|\x03(?!\d))?)/) {
-        $srv_thread_color = normalize_mirc_color($1);
-        my $msgthreadid = $2;
+        my ($raw_thread_color, $msgthreadid, $raw_post_color, $msgpostid) = ($1, $2, $3, $4 // '');
         $msgthreadid =~ s/…$//;
-        $srv_post_color = normalize_mirc_color($3);
-        my $msgpostid = $4 ? $4 : '';
         $msgpostid =~ s/…$//;
+        $srv_thread_color = normalize_mirc_color($raw_thread_color);
+        $srv_post_color = normalize_mirc_color($raw_post_color);
 
         if ($msgpostid ne '') {
             push(@msgpost_ids, $msgpostid);
@@ -1782,7 +1781,7 @@ sub signal_send_text {
         if ($id !~ /^$HISTORY_ID_RE$/) {
             (my $clean_id = $id) =~ s/…$//;
             my $full_id = msgthreadid_find($target, $clean_id);
-            if ($full_id && $full_id ne $id) {
+            if ($full_id && $full_id ne $id && $full_id =~ /^(?:$THREAD_ID_CANONICAL_RE)$/) {
                 $id = $full_id;
                 $modified = 1;
             }
@@ -1793,7 +1792,7 @@ sub signal_send_text {
             my ($qprefix, $qid, $qrest) = ($1, $2, $3);
             (my $clean_qid = $qid) =~ s/…$//;
             my $full_qid = msgthreadid_find($target, $clean_qid);
-            if ($full_qid && $full_qid ne $qid) {
+            if ($full_qid && $full_qid ne $qid && $full_qid =~ /^(?:$THREAD_ID_CANONICAL_RE)$/) {
                 $rest = "${qprefix}${full_qid}${qrest}";
                 $modified = 1;
             }
@@ -2263,6 +2262,7 @@ sub signal_message_own_public_replied {
         return;
     }
     my $msgid = $1;
+    $msgid =~ s/…$//;
 
     my $cache_size = Irssi::settings_get_int('matterircd_complete_replied_cache_size');
     if (cache_store(\@{$REPLIED_CACHE{$target}}, $msgid, $cache_size)) {
@@ -2288,6 +2288,7 @@ sub signal_message_public {
     my $msgthreadid;
     if ($msg =~ /\[(?:$rp_re|[^\]\s\@,\x03]+)?\@\@($THREAD_ID_RE)[\],]/) {
         $msgthreadid = $1;
+        $msgthreadid =~ s/…$//;
     } elsif ($msg =~ /\[(?:$rp_re)?([0-9a-f]{3})[\],]/) {
         $msgthreadid = $1;
     } else {
