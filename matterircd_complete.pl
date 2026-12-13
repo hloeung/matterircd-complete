@@ -41,7 +41,8 @@
 # By default, message/thread IDs are shortened to the first few
 # characters (default 5, preserving the leading $ on Matrix event IDs).
 # It is also colorized to make it easier to follow threaded
-# conversations. To disable shortening use:
+# conversations. To disable client-side shortening (for example, when
+# using server-side ShortenThreadID in matterircd.toml), use:
 #
 #   /set matterircd_complete_shorten_message_thread_id 0
 #
@@ -456,13 +457,13 @@ sub resolve_thread_color {
     return thread_color($id);
 }
 
-# Canonical and partial thread/message ID patterns across supported bridges:
-# Matrix ($ + 43-char), Slack (34-80 char), Mattermost (26-char),
-# Rocket.Chat (17-char), MSTeams (16-char), Google Chat (11-char),
-# and legacy matterircd 3-char hex.
-my $THREAD_ID_RE = qr/\$[0-9A-Za-z\-_\.\+\/]{43}|[0-9a-v]{34,80}|[0-9a-z]{26}|[0-9A-Za-z]{17}|[0-9a-v]{16}|[0-9A-Za-z_-]{11}/;
+# Canonical, server-shortened, and partial thread/message ID patterns across
+# supported bridges: Matrix ($ + 43-char or transparent short prefix),
+# Slack (34-80 char), Mattermost (26-char), Rocket.Chat (17-char),
+# MSTeams (16-char), Google Chat (11-char), Signal/WhatsApp, and legacy 3-hex.
+my $THREAD_ID_RE = qr/\$[0-9A-Za-z\-_\.\+\/]{43}|[0-9a-v]{34,80}|[0-9a-z]{26}|[0-9A-Za-z]{17}|[0-9a-v]{16}|[0-9A-Za-z_-]{11}|\$?[0-9A-Za-z\-_\.\+\/]{2,43}…?/;
 my $THREAD_ID_ANY_RE = qr/$THREAD_ID_RE|[0-9a-f]{3}/;
-my $THREAD_ID_PARTIAL_RE = qr/\$[0-9A-Za-z\-_\.\+\/]{1,43}|[0-9a-v]{44,80}|[0-9A-Za-z\-_\.\+\/]{43}|[0-9a-v]{27,42}|[0-9a-z]{18,26}|[0-9A-Za-z]{12,17}|[0-9A-Za-z_-]{1,11}/;
+my $THREAD_ID_PARTIAL_RE = qr/(?:\$[0-9A-Za-z\-_\.\+\/]{1,43}|[0-9a-v]{44,80}|[0-9A-Za-z\-_\.\+\/]{1,43})…?/;
 # Quote-in-reply prefix: '>' with optional length modifier (e.g. >5l, >6w, >10c).
 my $QUOTE_MOD_RE = qr/[1-9][0-9]*[lLwWcC]/;
 my $QUOTE_PREFIX_RE = qr/>(?:$QUOTE_MOD_RE)?/;
@@ -476,7 +477,7 @@ sub thread_id_prefix_offset {
 
 sub shorten_thread_id {
     my ($id, $len) = @_;
-    return $id unless defined $id && $len > 0 && $len < 25 && $id !~ /^[0-9a-f]{3}$/;
+    return $id unless defined $id && $len > 0 && $len < 25 && $id !~ /^[0-9a-f]{3}$/ && $id !~ /…$/;
     my $offset = thread_id_prefix_offset($id);
     return $id unless length($id) > $len + $offset;
     return substr($id, 0, $len + $offset) . '…';
@@ -582,7 +583,6 @@ sub update_msgthreadid {
     my($server, $msg, $nick, $address, $target) = @_;
 
     return unless chatnet_enabled($server);
-    return unless Irssi::settings_get_int('matterircd_complete_shorten_message_thread_id');
 
     # Only signal_continue() for messages we changed. Every call leaks a
     # little memory in irssi's perl bindings and most messages are untouched.
@@ -635,11 +635,13 @@ sub update_msgthreadid {
 
     my $channel_key = (defined($target) && (substr($target, 0, 1) eq '#' || $nick eq $server->{nick})) ? $target : $nick;
     my $internal_colors = Irssi::settings_get_bool('matterircd_complete_thread_id_colors');
-    my $thread_color = resolve_thread_color($msgthreadid, $channel_key, $srv_thread_color);
+    (my $thread_color_key = $msgthreadid) =~ s/…$//;
+    my $thread_color = resolve_thread_color($thread_color_key, $channel_key, $srv_thread_color);
     my $post_color = '';
     if ($msgpostid ne '') {
+        (my $post_color_key = $msgpostid) =~ s/…$//;
         my $eff_srv_post_color = defined($srv_post_color) ? $srv_post_color : $srv_thread_color;
-        $post_color = resolve_thread_color($msgpostid, $channel_key, $eff_srv_post_color);
+        $post_color = resolve_thread_color($post_color_key, $channel_key, $eff_srv_post_color);
         $post_color = '' if $post_color eq $thread_color;
     }
 
@@ -654,7 +656,7 @@ sub update_msgthreadid {
     }
 
     my $len = Irssi::settings_get_int('matterircd_complete_shorten_message_thread_id');
-    if (($len < 25) && ($nick !~ /^(?:mattermost|matrix|slack|msteams|googlechat|rocketchat)$/) && ($thread_m_style != 1)) {
+    if (($len > 0) && ($len < 25) && ($nick !~ /^(?:mattermost|matrix|slack|msteams|googlechat|rocketchat|signal|whatsapp)$/) && ($thread_m_style != 1)) {
         # Shorten to length configured. We use unicode ellipsis (...)
         # here to both allow word selection to just select parts of
         # the message/thread ID when copying & pasting and save on
@@ -1248,8 +1250,10 @@ sub cache_msgthreadid {
     if ($msg =~ /(?:\x03(\d{1,2}))?\[(?:$rp_re|[^\]\s\@,\x03]+)?\@\@($THREAD_ID_RE)(?:,(?:\x03(\d{1,2}))?\@\@($THREAD_ID_RE)(?(3)(?:\x03(?:\d{1,2})?)?))?\](?(1)(?:\x0f|\x03(?!\d))?)/) {
         $srv_thread_color = normalize_mirc_color($1);
         my $msgthreadid = $2;
+        $msgthreadid =~ s/…$//;
         $srv_post_color = normalize_mirc_color($3);
         my $msgpostid = $4 ? $4 : '';
+        $msgpostid =~ s/…$//;
 
         if ($msgpostid ne '') {
             push(@msgpost_ids, $msgpostid);
@@ -1266,8 +1270,10 @@ sub cache_msgthreadid {
     elsif ($msg =~ /(?:\x03(\d{1,2}))?\[(?:$rp_re)?([0-9a-f]{3})(?:,(?:\x03(\d{1,2}))?([0-9a-f]{3})(?(3)(?:\x03(?:\d{1,2})?)?))?\](?(1)(?:\x0f|\x03(?!\d))?)/) {
         $srv_thread_color = normalize_mirc_color($1);
         my $msgthreadid = $2;
+        $msgthreadid =~ s/…$//;
         $srv_post_color = normalize_mirc_color($3);
         my $msgpostid = $4 ? $4 : '';
+        $msgpostid =~ s/…$//;
 
         if ($msgpostid ne '') {
             push(@msgpost_ids, $msgpostid);
@@ -1774,7 +1780,8 @@ sub signal_send_text {
         }
 
         if ($id !~ /^$HISTORY_ID_RE$/) {
-            my $full_id = msgthreadid_find($target, $id);
+            (my $clean_id = $id) =~ s/…$//;
+            my $full_id = msgthreadid_find($target, $clean_id);
             if ($full_id && $full_id ne $id) {
                 $id = $full_id;
                 $modified = 1;
@@ -1784,7 +1791,8 @@ sub signal_send_text {
         # Expand cross-post quote ID in @@<THREAD_ID> >[<N><l|w|c>]@@<POST_ID> <msg>
         if ($quote eq '' && $rest =~ /^(\s+$QUOTE_PREFIX_RE\@\@)($THREAD_ID_PARTIAL_RE)(\s.*)$/) {
             my ($qprefix, $qid, $qrest) = ($1, $2, $3);
-            my $full_qid = msgthreadid_find($target, $qid);
+            (my $clean_qid = $qid) =~ s/…$//;
+            my $full_qid = msgthreadid_find($target, $clean_qid);
             if ($full_qid && $full_qid ne $qid) {
                 $rest = "${qprefix}${full_qid}${qrest}";
                 $modified = 1;
