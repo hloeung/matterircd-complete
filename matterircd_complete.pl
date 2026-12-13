@@ -1394,6 +1394,13 @@ sub cache_msgthreadid {
         $MSGTHREADID_SERVER_COLOR{$key} = \%keep;
     }
 
+    my $srv_short = $MSGTHREADID_SERVER_SHORT{$key};
+    if ($srv_short && keys(%$srv_short) > 2 * $cached + 16) {
+        my %keep = map { $_ => $srv_short->{$_} } grep { exists $srv_short->{$_} }
+            (@{$MSGTHREADID_CACHE{$key}}, @{$MSGTHREADID_MOST_RECENT_CACHE{$key}});
+        $MSGTHREADID_SERVER_SHORT{$key} = \%keep;
+    }
+
     # Track last message's IDs per channel for permalink generation.
     if (@msgids) {
         $LAST_CHANNEL_MSGTHREAD{$key} = {
@@ -1424,6 +1431,7 @@ sub cmd_matterircd_complete_msgthreadid_cache_clear {
         %MSGTHREADID_MOST_RECENT_CACHE = ();
         %MSGTHREADID_LAST_NICK = ();
         %MSGTHREADID_SERVER_COLOR = ();
+        %MSGTHREADID_SERVER_SHORT = ();
         %LAST_CHANNEL_MSGTHREAD = ();
         %MSGTHREADID_CACHE_SEARCH_RECENT = ();
         %MSGTHREADID_CACHE_SEARCH_RECENT_TIME = ();
@@ -1437,6 +1445,7 @@ sub cmd_matterircd_complete_msgthreadid_cache_clear {
     delete $MSGTHREADID_MOST_RECENT_CACHE{$channel};
     delete $MSGTHREADID_LAST_NICK{$channel};
     delete $MSGTHREADID_SERVER_COLOR{$channel};
+    delete $MSGTHREADID_SERVER_SHORT{$channel};
     delete $LAST_CHANNEL_MSGTHREAD{$channel};
     delete $MSGTHREADID_CACHE_SEARCH_RECENT{$channel};
     delete $MSGTHREADID_CACHE_SEARCH_RECENT_TIME{$channel};
