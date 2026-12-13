@@ -465,6 +465,15 @@ my $THREAD_ID_CANONICAL_RE = qr/\$[0-9A-Za-z\-_\.\+\/]{43}|[0-9a-v]{34,80}|[0-9a
 my $THREAD_ID_RE = qr/(?:$THREAD_ID_CANONICAL_RE|\$?[0-9A-Za-z\-_\.\+\/]{2,80})(?:…)?(?![0-9A-Za-z\-_\.\+\/]|…)/;
 my $THREAD_ID_ANY_RE = qr/$THREAD_ID_RE|[0-9a-f]{3}/;
 my $THREAD_ID_PARTIAL_RE = qr/(?:\$[0-9A-Za-z\-_\.\+\/]{1,43}|[0-9a-v]{44,80}|[0-9A-Za-z\-_\.\+\/]{1,43})(?:…)?/;
+my %MSGTHREADID_SERVER_SHORT;
+
+sub is_server_short_id {
+    my ($target, $id) = @_;
+    return 0 unless defined $id && length($id);
+    return 1 if defined $target && $MSGTHREADID_SERVER_SHORT{$target} && $MSGTHREADID_SERVER_SHORT{$target}{$id};
+    return 0 if $id =~ /^(?:$THREAD_ID_CANONICAL_RE|[0-9a-f]{3})$/;
+    return 1;
+}
 # Quote-in-reply prefix: '>' with optional length modifier (e.g. >5l, >6w, >10c).
 my $QUOTE_MOD_RE = qr/[1-9][0-9]*[lLwWcC]/;
 my $QUOTE_PREFIX_RE = qr/>(?:$QUOTE_MOD_RE)?/;
@@ -678,7 +687,7 @@ sub update_msgthreadid {
         $msg =~ s/\@\@PLACEHOLDER\@\@/${thread_color}[${prefix}${msgthreadid},${msgpostid}]${color_end}/;
     }
 
-    Irssi::signal_continue($server, $msg, $nick, $address, $target);
+    Irssi::signal_continue($server, $msg, $nick, $address, $target) if $msg ne $orig_msg;
 }
 Irssi::signal_add_last('message irc action', 'update_msgthreadid');
 Irssi::signal_add_last('message irc notice', 'update_msgthreadid');
@@ -818,6 +827,7 @@ sub cmd_last_message_permalink {
     }
 
     if (defined $target_id && length $target_id) {
+        $target_id =~ s/…$//;
         my ($full_id, $match_count) = msgthreadid_find($channel, $target_id);
         if (!$full_id && $target_id =~ /^[0-9A-Za-z\-_\.\+\/]{43}$/) {
             $full_id = "\$${target_id}";
@@ -828,6 +838,11 @@ sub cmd_last_message_permalink {
         }
         if (!$full_id || $match_count != 1) {
             _wi_print($wi, "[matterircd_complete] No unique full message/thread ID found for ${target_id}");
+            return;
+        }
+        if (is_server_short_id($channel, $full_id)) {
+            my $service_nick = Irssi::settings_get_str('matterircd_complete_service_account_nick');
+            $server->command("MSG ${service_nick} PERMALINK ${channel} ${full_id}");
             return;
         }
         _wi_print($wi, "Thread ID: ${base_url}${full_id}");
@@ -841,6 +856,13 @@ sub cmd_last_message_permalink {
 
     my $thread_id = $LAST_CHANNEL_MSGTHREAD{$channel}{thread_id};
     my $post_id   = $LAST_CHANNEL_MSGTHREAD{$channel}{post_id};
+
+    if (is_server_short_id($channel, $thread_id) || ($post_id ne '' && is_server_short_id($channel, $post_id))) {
+        my $service_nick = Irssi::settings_get_str('matterircd_complete_service_account_nick');
+        my $req_id = ($post_id ne '') ? $post_id : $thread_id;
+        $server->command("MSG ${service_nick} PERMALINK ${channel} ${req_id}");
+        return;
+    }
 
     _wi_print($wi, "Thread ID: ${base_url}${thread_id}");
     if ($post_id ne '') {
@@ -1246,12 +1268,13 @@ sub cache_msgthreadid {
 
     my ($srv_thread_color, $srv_post_color);
     my $rp_re = reply_prefix_re();
+    my ($thread_is_short, $post_is_short) = (0, 0);
 
     # Mattermost, Matrix, Slack, MSTeams, Google Chat, and Rocket.Chat message/thread IDs.
     if ($msg =~ /(?:\x03(\d{1,2}))?\[(?:$rp_re|[^\]\s\@,\x03]+)?\@\@($THREAD_ID_RE)(?:,(?:\x03(\d{1,2}))?\@\@($THREAD_ID_RE)(?(3)(?:\x03(?:\d{1,2})?)?))?\](?(1)(?:\x0f|\x03(?!\d))?)/) {
         my ($raw_thread_color, $msgthreadid, $raw_post_color, $msgpostid) = ($1, $2, $3, $4 // '');
-        $msgthreadid =~ s/…$//;
-        $msgpostid =~ s/…$//;
+        $thread_is_short = ($msgthreadid =~ s/…$//) || ($msgthreadid !~ /^(?:$THREAD_ID_CANONICAL_RE)$/) ? 1 : 0;
+        $post_is_short   = ($msgpostid ne '') && (($msgpostid =~ s/…$//) || ($msgpostid !~ /^(?:$THREAD_ID_CANONICAL_RE)$/)) ? 1 : 0;
         $srv_thread_color = normalize_mirc_color($raw_thread_color);
         $srv_post_color = normalize_mirc_color($raw_post_color);
 
@@ -1306,6 +1329,11 @@ sub cache_msgthreadid {
 
     # Parent / thread IDs only.
     for my $msgid (@msgids) {
+        if ($thread_is_short) {
+            $MSGTHREADID_SERVER_SHORT{$key}{$msgid} = 1;
+        } else {
+            delete $MSGTHREADID_SERVER_SHORT{$key}{$msgid} if $MSGTHREADID_SERVER_SHORT{$key};
+        }
         $MSGTHREADID_LAST_NICK{$key}{$msgid} = $nick;
         $MSGTHREADID_SERVER_COLOR{$key}{$msgid} = $srv_thread_color if defined $srv_thread_color;
         if ($nick eq $server->{nick}) {
@@ -1320,6 +1348,11 @@ sub cache_msgthreadid {
     # Most recent posts / replies to threads (kept in most-recent cache only).
     my $eff_srv_post_color = defined($srv_post_color) ? $srv_post_color : $srv_thread_color;
     for my $msgpostid (@msgpost_ids) {
+        if ($post_is_short) {
+            $MSGTHREADID_SERVER_SHORT{$key}{$msgpostid} = 1;
+        } else {
+            delete $MSGTHREADID_SERVER_SHORT{$key}{$msgpostid} if $MSGTHREADID_SERVER_SHORT{$key};
+        }
         $MSGTHREADID_LAST_NICK{$key}{$msgpostid} = $nick;
         $MSGTHREADID_SERVER_COLOR{$key}{$msgpostid} = $eff_srv_post_color if defined $eff_srv_post_color;
         if (cache_store(\@{$MSGTHREADID_MOST_RECENT_CACHE{$key}}, $msgpostid, $cache_size)) {
@@ -1534,7 +1567,9 @@ Irssi::signal_add_last('message own_private', 'signal_message_own_msgthreadid');
 sub msgthreadid_find {
     my ($target, $id) = @_;
 
-    return unless defined $id && length($id);
+    return unless defined $id;
+    $id =~ s/…$//;
+    return unless length($id);
 
     my $want_all = wantarray;
     my $has_dollar = (substr($id, 0, 1) eq '$') ? 1 : 0;
@@ -1779,9 +1814,11 @@ sub signal_send_text {
         }
 
         if ($id !~ /^$HISTORY_ID_RE$/) {
-            (my $clean_id = $id) =~ s/…$//;
-            my $full_id = msgthreadid_find($target, $clean_id);
-            if ($full_id && $full_id ne $id && $full_id =~ /^(?:$THREAD_ID_CANONICAL_RE)$/) {
+            if ($id =~ s/…$//) {
+                $modified = 1;
+            }
+            my $full_id = msgthreadid_find($target, $id);
+            if ($full_id && $full_id ne $id && !is_server_short_id($target, $full_id)) {
                 $id = $full_id;
                 $modified = 1;
             }
@@ -1790,10 +1827,14 @@ sub signal_send_text {
         # Expand cross-post quote ID in @@<THREAD_ID> >[<N><l|w|c>]@@<POST_ID> <msg>
         if ($quote eq '' && $rest =~ /^(\s+$QUOTE_PREFIX_RE\@\@)($THREAD_ID_PARTIAL_RE)(\s.*)$/) {
             my ($qprefix, $qid, $qrest) = ($1, $2, $3);
-            (my $clean_qid = $qid) =~ s/…$//;
-            my $full_qid = msgthreadid_find($target, $clean_qid);
-            if ($full_qid && $full_qid ne $qid && $full_qid =~ /^(?:$THREAD_ID_CANONICAL_RE)$/) {
-                $rest = "${qprefix}${full_qid}${qrest}";
+            my $qmod = ($qid =~ s/…$//) ? 1 : 0;
+            my $full_qid = msgthreadid_find($target, $qid);
+            if ($full_qid && $full_qid ne $qid && !is_server_short_id($target, $full_qid)) {
+                $qid = $full_qid;
+                $qmod = 1;
+            }
+            if ($qmod) {
+                $rest = "${qprefix}${qid}${qrest}";
                 $modified = 1;
             }
         }
