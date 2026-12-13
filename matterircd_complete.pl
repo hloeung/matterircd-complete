@@ -1493,47 +1493,6 @@ sub signal_message_own_msgthreadid {
 
     my $cache_size = Irssi::settings_get_int('matterircd_complete_message_thread_id_cache_size');
 
-    if ($msgthreadid !~ /^$HISTORY_ID_RE$/) {
-        # Skip root-thread cache update for reactions and unthreaded >@@ quotes,
-        # since neither replies in-thread and the ID may be a child post ID.
-        my $found_in_recent = 0;
-        if ($reaction ne '' || $is_unthreaded_quote) {
-            if (grep { $_ eq $msgthreadid } @{$MSGTHREADID_CACHE{$target}}) {
-                $found_in_recent = 1;
-            }
-        }
-
-        if (not $found_in_recent) {
-            # Only conversation replies become sticky and enter the root thread cycle cache
-            if ($reaction eq '' && !$is_unthreaded_quote) {
-                $MSGTHREADID_CACHE_SEARCH_RECENT{$target} = $msgthreadid;
-                $MSGTHREADID_CACHE_SEARCH_RECENT_TIME{$target} = time();
-
-                if (cache_store(\@{$MSGTHREADID_CACHE{$target}}, $msgthreadid, $cache_size)) {
-                    $MSGTHREADID_CACHE_INDEX = 0;
-                    stats_increment(\$MSGTHREADID_CACHE_STATS);
-                }
-            }
-
-            # Reactions and quotes can still refresh their place in the general most-recent cache for Tab completion
-            if (cache_store(\@{$MSGTHREADID_MOST_RECENT_CACHE{$target}}, $msgthreadid, $cache_size)) {
-                $MSGTHREADID_CACHE_INDEX = 0;
-                stats_increment(\$MSGTHREADID_MOST_RECENT_CACHE_STATS);
-            }
-        }
-    }
-
-    # For cross-post quotes, refresh the quoted post ID in the most-recent cache only
-    if ($quotepostid ne '' && $quotepostid !~ /^$HISTORY_ID_RE$/ && $quotepostid ne $msgthreadid) {
-        if (!grep { $_ eq $quotepostid } @{$MSGTHREADID_CACHE{$target}}) {
-            if (cache_store(\@{$MSGTHREADID_MOST_RECENT_CACHE{$target}}, $quotepostid, $cache_size)) {
-                $MSGTHREADID_CACHE_INDEX = 0;
-                stats_increment(\$MSGTHREADID_MOST_RECENT_CACHE_STATS);
-            }
-        }
-    }
-
-    my $internal_colors = Irssi::settings_get_bool('matterircd_complete_thread_id_colors');
     my $thread_color_id = $msgthreadid;
     if ($msgthreadid !~ /^$HISTORY_ID_RE$/) {
         my ($matched_id, $match_count) = msgthreadid_find($target, $msgthreadid);
@@ -1544,6 +1503,48 @@ sub signal_message_own_msgthreadid {
         my ($matched_qid, $qmatch_count) = msgthreadid_find($target, $quotepostid);
         $post_color_id = $matched_qid if $matched_qid && $qmatch_count == 1;
     }
+
+    if ($thread_color_id !~ /^$HISTORY_ID_RE$/) {
+        # Skip root-thread cache update for reactions and unthreaded >@@ quotes,
+        # since neither replies in-thread and the ID may be a child post ID.
+        my $found_in_recent = 0;
+        if ($reaction ne '' || $is_unthreaded_quote) {
+            if (grep { $_ eq $thread_color_id } @{$MSGTHREADID_CACHE{$target}}) {
+                $found_in_recent = 1;
+            }
+        }
+
+        if (not $found_in_recent) {
+            # Only conversation replies become sticky and enter the root thread cycle cache
+            if ($reaction eq '' && !$is_unthreaded_quote) {
+                $MSGTHREADID_CACHE_SEARCH_RECENT{$target} = $thread_color_id;
+                $MSGTHREADID_CACHE_SEARCH_RECENT_TIME{$target} = time();
+
+                if (cache_store(\@{$MSGTHREADID_CACHE{$target}}, $thread_color_id, $cache_size)) {
+                    $MSGTHREADID_CACHE_INDEX = 0;
+                    stats_increment(\$MSGTHREADID_CACHE_STATS);
+                }
+            }
+
+            # Reactions and quotes can still refresh their place in the general most-recent cache for Tab completion
+            if (cache_store(\@{$MSGTHREADID_MOST_RECENT_CACHE{$target}}, $thread_color_id, $cache_size)) {
+                $MSGTHREADID_CACHE_INDEX = 0;
+                stats_increment(\$MSGTHREADID_MOST_RECENT_CACHE_STATS);
+            }
+        }
+    }
+
+    # For cross-post quotes, refresh the quoted post ID in the most-recent cache only
+    if ($post_color_id ne '' && $post_color_id !~ /^$HISTORY_ID_RE$/ && $post_color_id ne $thread_color_id) {
+        if (!grep { $_ eq $post_color_id } @{$MSGTHREADID_CACHE{$target}}) {
+            if (cache_store(\@{$MSGTHREADID_MOST_RECENT_CACHE{$target}}, $post_color_id, $cache_size)) {
+                $MSGTHREADID_CACHE_INDEX = 0;
+                stats_increment(\$MSGTHREADID_MOST_RECENT_CACHE_STATS);
+            }
+        }
+    }
+
+    my $internal_colors = Irssi::settings_get_bool('matterircd_complete_thread_id_colors');
     my $thread_color = resolve_thread_color($thread_color_id, $target);
     my $post_color = ($post_color_id ne '') ? resolve_thread_color($post_color_id, $target) : '';
     $post_color = '' if $post_color eq $thread_color;
