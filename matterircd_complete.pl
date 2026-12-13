@@ -430,9 +430,19 @@ sub normalize_mirc_color {
 sub get_server_thread_color {
     my ($id, $channel) = @_;
     return undef unless defined $id && $id ne '';
-    if (defined $channel && exists $MSGTHREADID_SERVER_COLOR{$channel}
-        && defined $MSGTHREADID_SERVER_COLOR{$channel}{$id}) {
-        return $MSGTHREADID_SERVER_COLOR{$channel}{$id};
+    if (defined $channel && exists $MSGTHREADID_SERVER_COLOR{$channel}) {
+        return $MSGTHREADID_SERVER_COLOR{$channel}{$id}
+            if defined $MSGTHREADID_SERVER_COLOR{$channel}{$id};
+        # Match a unique prefix/superstring when user typed a shorter or longer prefix than cached.
+        my $found;
+        for my $k (keys %{$MSGTHREADID_SERVER_COLOR{$channel}}) {
+            next unless defined $MSGTHREADID_SERVER_COLOR{$channel}{$k};
+            if (index($k, $id) == 0 || index($id, $k) == 0) {
+                return undef if defined $found;
+                $found = $MSGTHREADID_SERVER_COLOR{$channel}{$k};
+            }
+        }
+        return $found if defined $found;
     }
     if ($id !~ /^[0-9a-f]{3}$/) {
         for my $ch (keys %MSGTHREADID_SERVER_COLOR) {
@@ -1515,8 +1525,18 @@ sub signal_message_own_msgthreadid {
     }
 
     my $internal_colors = Irssi::settings_get_bool('matterircd_complete_thread_id_colors');
-    my $thread_color = resolve_thread_color($msgthreadid, $target);
-    my $post_color = ($quotepostid ne '') ? resolve_thread_color($quotepostid, $target) : '';
+    my $thread_color_id = $msgthreadid;
+    if ($msgthreadid !~ /^$HISTORY_ID_RE$/) {
+        my ($matched_id, $match_count) = msgthreadid_find($target, $msgthreadid);
+        $thread_color_id = $matched_id if $matched_id && $match_count == 1;
+    }
+    my $post_color_id = $quotepostid;
+    if ($quotepostid ne '' && $quotepostid !~ /^$HISTORY_ID_RE$/) {
+        my ($matched_qid, $qmatch_count) = msgthreadid_find($target, $quotepostid);
+        $post_color_id = $matched_qid if $matched_qid && $qmatch_count == 1;
+    }
+    my $thread_color = resolve_thread_color($thread_color_id, $target);
+    my $post_color = ($post_color_id ne '') ? resolve_thread_color($post_color_id, $target) : '';
     $post_color = '' if $post_color eq $thread_color;
     my $reset_code = $internal_colors ? "\x0f" : "\x03";
     my $color_end = ($thread_color ne '') ? $reset_code : '';
