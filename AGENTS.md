@@ -28,7 +28,7 @@
 
 - **NEVER** run `git commit`, `git push`, `git tag`, or any command that modifies Git history or remote repositories (including `git commit --amend`, `git rebase`, or `git push --force`).
 - **Read-only Git & GitHub CLI commands are allowed:** `git status`, `git diff`, `git log`, `git show`, and `gh pr view` (or read-only `gh api` queries) for PRs against `hloeung/matterircd-complete`. Always use `gh pr view` or `gh api` for fetching GitHub PR details and review comments rather than `curl` or Python scripts.
-- **When a task is complete:** Leave all edits in the working tree (unstaged), run `git status` to verify the changed files, and provide a concise summary of the changes plus a suggested commit message and PR title & description for the human to review and commit.
+- **When a task is complete:** Leave all edits in the working tree (unstaged), run `git status` to verify the changed files, and provide a concise summary of the changes plus a suggested commit message for the human to review and commit. Include a suggested GitHub PR title & description only on the first change in a conversation or when explicitly requested (do not repeat it on subsequent follow-up changes).
 - **PR description format:** Provide GitHub PR descriptions in Markdown with the following sections:
   - `## Summary`: concise overview plus a numbered list of changes with bolded titles and affected file names in backticks (e.g., `1. **Short title (`matterircd_complete.pl`):** what changed and why.`).
   - `## Risks & Potential Regressions`: risk level (e.g., Very Low / Low / Medium / High) and concrete potential fallout, edge cases, or behavioral changes reviewers should watch for.
