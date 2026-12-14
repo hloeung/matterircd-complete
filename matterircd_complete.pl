@@ -39,7 +39,7 @@
 #   @ +TAB to tab auto-complete IRC nick. Active users appear first.
 #
 # By default, message/thread IDs are shortened to the first few
-# characters (default 5, preserving the leading $ on Matrix event IDs).
+# characters (default 5, preserving any leading $ on legacy Matrix IDs).
 # It is also colorized to make it easier to follow threaded
 # conversations. To disable client-side shortening (for example, when
 # using server-side ShortenThreadID in matterircd.toml), use:
@@ -468,13 +468,15 @@ sub resolve_thread_color {
 }
 
 # Canonical, server-shortened, and partial thread/message ID patterns across
-# supported bridges: Matrix ($ + 43-char or transparent short prefix),
+# supported bridges: Matrix (43-char v3/v4 or v1/v2 opaque:server, with or
+# without leading '$', plus transparent short prefixes),
 # Slack (34-80 char), Mattermost (26-char), Rocket.Chat (17-char),
 # MSTeams (16-char), Google Chat (11-char), Signal/WhatsApp, and legacy 3-hex.
-my $THREAD_ID_CANONICAL_RE = qr/\$[0-9A-Za-z\-_\.\+\/]{43}|[0-9a-v]{34,80}|[0-9a-z]{26}|[0-9A-Za-z]{17}|[0-9a-v]{16}|[0-9A-Za-z_-]{11}/;
+my $MATRIX_V1_ID_RE = qr/\$?[0-9A-Za-z\-_\.\+\/]+:(?:\[[0-9A-Fa-f:.]{2,45}\]|[0-9A-Za-z.-]+)(?::[0-9]{1,5})?/;
+my $THREAD_ID_CANONICAL_RE = qr/\$?[0-9A-Za-z\-_\.\+\/]{43}|$MATRIX_V1_ID_RE|[0-9a-v]{34,80}|[0-9a-z]{26}|[0-9A-Za-z]{17}|[0-9a-v]{16}|[0-9A-Za-z_-]{11}/;
 my $THREAD_ID_RE = qr/(?:$THREAD_ID_CANONICAL_RE|\$?[0-9A-Za-z\-_\.\+\/]{2,80})(?:…)?(?![0-9A-Za-z\-_\.\+\/]|…)/;
 my $THREAD_ID_ANY_RE = qr/$THREAD_ID_RE|[0-9a-f]{3}/;
-my $THREAD_ID_PARTIAL_RE = qr/(?:\$[0-9A-Za-z\-_\.\+\/]{1,43}|[0-9a-v]{44,80}|[0-9A-Za-z\-_\.\+\/]{1,43})(?:…)?/;
+my $THREAD_ID_PARTIAL_RE = qr/(?:$MATRIX_V1_ID_RE|\$[0-9A-Za-z\-_\.\+\/]{1,43}|[0-9a-v]{44,80}|[0-9A-Za-z\-_\.\+\/]{1,43})(?:…)?/;
 my %MSGTHREADID_SERVER_SHORT;
 
 sub is_server_short_id {
@@ -514,10 +516,7 @@ sub cmd_matterircd_complete_thread_id_get_color {
 
     if ($wi && ($wi->{type} eq 'CHANNEL' || $wi->{type} eq 'QUERY')) {
         my ($full_id, $match_count) = msgthreadid_find($wi->{name}, $id);
-        if (!$full_id && $id =~ /^[0-9A-Za-z\-_\.\+\/]{43}$/) {
-            $full_id = "\$${id}";
-            $match_count = 1;
-        } elsif (!$full_id && $id =~ /^(?:$THREAD_ID_ANY_RE)$/) {
+        if (!$full_id && $id =~ /^(?:$THREAD_ID_ANY_RE)$/) {
             $full_id = $id;
             $match_count = 1;
         }
@@ -839,10 +838,7 @@ sub cmd_last_message_permalink {
     if (defined $target_id && length $target_id) {
         $target_id =~ s/…$//;
         my ($full_id, $match_count) = msgthreadid_find($channel, $target_id);
-        if (!$full_id && $target_id =~ /^[0-9A-Za-z\-_\.\+\/]{43}$/) {
-            $full_id = "\$${target_id}";
-            $match_count = 1;
-        } elsif (!$full_id && $target_id =~ /^(?:$THREAD_ID_RE)$/) {
+        if (!$full_id && $target_id =~ /^(?:$THREAD_ID_RE)$/) {
             $full_id = $target_id;
             $match_count = 1;
         }
@@ -1027,10 +1023,12 @@ sub cmd_message_thread_id_last {
     my $len = Irssi::settings_get_int('matterircd_complete_shorten_message_thread_id');
     my $thread_m_style = ($id =~ /^[0-9a-f]{3}$/) ? 1 : 0;
     my $search_id = $id;
-    if (substr($search_id, 0, 1) ne '$') {
-        my ($full_id) = msgthreadid_find($target, $search_id);
-        if (($full_id && substr($full_id, 0, 1) eq '$') || $search_id =~ /^[0-9A-Za-z\-_\.\+\/]{43}$/) {
+    my ($full_id) = msgthreadid_find($target, $search_id);
+    if ($full_id) {
+        if (substr($full_id, 0, 1) eq '$' && substr($search_id, 0, 1) ne '$') {
             $search_id = "\$${search_id}";
+        } elsif (substr($full_id, 0, 1) ne '$' && substr($search_id, 0, 1) eq '$') {
+            $search_id = substr($search_id, 1);
         }
     }
     my $offset = thread_id_prefix_offset($search_id);
@@ -1602,16 +1600,17 @@ sub msgthreadid_find {
     return unless length($id);
 
     my $want_all = wantarray;
-    my $has_dollar = (substr($id, 0, 1) eq '$') ? 1 : 0;
+    my $bare_id = (substr($id, 0, 1) eq '$') ? substr($id, 1) : $id;
+    return unless length($bare_id);
     my @matches = ();
     my %seen = ();
 
     # Search most recent cache first (replies to posts, reactions, etc.)
     if (exists $MSGTHREADID_MOST_RECENT_CACHE{$target}) {
         for my $cached_id (@{$MSGTHREADID_MOST_RECENT_CACHE{$target}}) {
-            my $matched = $has_dollar
-                ? (index($cached_id, $id) == 0)
-                : (substr($cached_id, 0, 1) eq '$' ? index($cached_id, $id, 1) == 1 : index($cached_id, $id) == 0);
+            my $matched = (substr($cached_id, 0, 1) eq '$')
+                ? (index($cached_id, $bare_id, 1) == 1)
+                : (index($cached_id, $bare_id) == 0);
             if ($matched) {
                 return $cached_id unless $want_all;
                 push(@matches, $cached_id) unless $seen{$cached_id}++;
@@ -1622,9 +1621,9 @@ sub msgthreadid_find {
     # Search main thread ID cache
     if (exists $MSGTHREADID_CACHE{$target}) {
         for my $cached_id (@{$MSGTHREADID_CACHE{$target}}) {
-            my $matched = $has_dollar
-                ? (index($cached_id, $id) == 0)
-                : (substr($cached_id, 0, 1) eq '$' ? index($cached_id, $id, 1) == 1 : index($cached_id, $id) == 0);
+            my $matched = (substr($cached_id, 0, 1) eq '$')
+                ? (index($cached_id, $bare_id, 1) == 1)
+                : (index($cached_id, $bare_id) == 0);
             if ($matched) {
                 return $cached_id unless $want_all;
                 push(@matches, $cached_id) unless $seen{$cached_id}++;
@@ -1812,15 +1811,7 @@ sub signal_send_text {
     return unless $wi->{type} eq 'CHANNEL' || $wi->{type} eq 'QUERY';
     return unless Irssi::settings_get_int('matterircd_complete_message_thread_id_cache_size');
 
-    # Double-click selecting a Matrix event ID drops the leading '$' so
-    # restore it when pasted (for both the leading ID and a cross-post quote ID).
     my $modified = 0;
-    if ($line =~ s/^((?:$QUOTE_PREFIX_RE)?)\@\@([0-9A-Za-z\-_\.\+\/]{43})(\s|$)/$1\@\@\$$2$3/) {
-        $modified = 1;
-    }
-    if ($line =~ s/^(\@\@(?:$THREAD_ID_PARTIAL_RE|$HISTORY_ID_RE)\s+$QUOTE_PREFIX_RE)\@\@([0-9A-Za-z\-_\.\+\/]{43})(\s|$)/$1\@\@\$$2$3/) {
-        $modified = 1;
-    }
 
     if ($line =~ /^((?:$QUOTE_PREFIX_RE)?)\@\@($THREAD_ID_PARTIAL_RE|$HISTORY_ID_RE)(\s.*)?$/) {
         my $quote = $1;
