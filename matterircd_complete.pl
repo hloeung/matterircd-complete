@@ -278,13 +278,39 @@ Irssi::settings_add_int('matterircd_complete', 'matterircd_complete_message_thre
 Irssi::settings_add_bool('matterircd_complete', 'matterircd_complete_shorten_message_thread_id_hide_prefix', 1);
 Irssi::settings_add_str('matterircd_complete', 'matterircd_complete_override_reply_prefix', '↪');
 
+# Cached hot-path settings, refreshed on startup and setup changed/reread.
+my $CFG_OVERRIDE_REPLY_PREFIX     = '↪';
+my $CFG_THREAD_ID_COLORS          = 1;
+my $CFG_THREAD_ID_COLOR           = -1;
+my $CFG_FIXED_COLOR_IRC           = '';
+my $CFG_FIXED_COLOR_FMT           = '';
+my $CFG_THREAD_ID_ALLOW_BOLD      = 0;
+my $CFG_THREAD_ID_ALLOW_ITALIC    = 0;
+my $CFG_THREAD_ID_ALLOW_UNDERLINE = 0;
+my $CFG_SHORTEN_LEN               = 5;
+my $CFG_THREAD_ID_MIN             = 0;
+my $CFG_HIDE_PREFIX               = 1;
+my $CFG_MSGTHREADID_CACHE_SIZE    = 128;
+my $CFG_NICK_CACHE_SIZE           = 16;
+my $CFG_REPLIED_CACHE_SIZE        = 32;
+my $CFG_ADD_NICK_REPLIED          = 1;
+my $CFG_REPLY_AT_START            = 1;
+my $CFG_REACTIONS_CACHE_SIZE      = 32;
+my $CFG_SEND_TYPING               = 0;
+my $CFG_TYPING_WINDOW_ACTIVITY    = 1;
+my $CFG_LIVE_PREVIEW_HIDE_NICK    = 0;
+my $CFG_COLORS_ANSI_24BIT         = 0;
+
+my $REPLY_PREFIX_RE_STR = '';
+my $RE_MSG_THREAD_AT;
+my $RE_MSG_THREAD_3HEX;
+my $RE_MSG_THREAD_3HEX_START;
+my $RE_MSG_THREAD_3HEX_END;
+my $RE_MSG_THREAD_3HEX_LEGACY_START = qr/^(?:\x03(\d{1,2}))?\[[0-9a-f]{3}->([0-9a-f]{3})\](?(1)(?:\x0f|\x03(?!\d))?)/;
+my $RE_MSG_THREAD_3HEX_LEGACY_END   = qr/(?:\x03(\d{1,2}))?\[[0-9a-f]{3}->([0-9a-f]{3})\](?(1)(?:\x0f|\x03(?!\d))?)\s*$/;
+
 sub reply_prefix_re {
-    my $override = Irssi::settings_get_str('matterircd_complete_override_reply_prefix');
-    my @prefixes = ('->', '↪');
-    if (defined($override) && $override ne '' && $override ne '->' && $override ne '↪') {
-        unshift(@prefixes, $override);
-    }
-    return join('|', map { quotemeta($_) } @prefixes);
+    return $REPLY_PREFIX_RE_STR;
 }
 
 # Taken from nickcolor_expando irssi script and adapted for our use
@@ -318,19 +344,20 @@ sub xcolor_to_irssi {
 sub hex_to_ansi {
     return $_[0] if index($_[0], "\x04") == -1;
 
-    $_[0] =~ s{
-        \x04 ([[:xdigit:]]{2}) ([[:xdigit:]]{2}) ([[:xdigit:]]{2})
-        ( ,  ([[:xdigit:]]{2}) ([[:xdigit:]]{2}) ([[:xdigit:]]{2}) )?
+    my $text = $_[0];
+    $text =~ s{
+        \x04 ([0-9A-Fa-f]{2}) ([0-9A-Fa-f]{2}) ([0-9A-Fa-f]{2})
+        ( ,  ([0-9A-Fa-f]{2}) ([0-9A-Fa-f]{2}) ([0-9A-Fa-f]{2}) )?
     }{
-        (sprintf "\x1b[38;2;%s;%s;%sm",
+        (sprintf "\x1b[38;2;%d;%d;%dm",
          (hex $1), (hex $2), (hex $3)) . ( $4 ?
-        (sprintf "\x1b[48;2;%s;%s;%sm",
+        (sprintf "\x1b[48;2;%d;%d;%dm",
          (hex $5), (hex $6), (hex $7)) : '' )
     }gex;
 
-    $_[0] =~ s{\x04}{\x1b[39m\x1b[49m}gx;
+    $text =~ s{\x04}{\x1b[39m\x1b[49m}g if index($text, "\x04") != -1;
 
-    return $_[0];
+    return $text;
 }
 
 # Convert modern IRC strikethrough (0x1e) to ANSI escape sequences
@@ -353,67 +380,79 @@ sub strikethrough_to_ansi {
     return $text;
 }
 
-# Built once, rather than on every get_thread_format() call.
-my @nums = (0..9,'a'..'z');
-my $chr=join('',@nums);
-my %nums = map { $nums[$_] => $_ } 0..$#nums;
+# Precomputed byte-to-weight table (0-9 => 0..9, a-z/A-Z => 10..35, all * 36)
+# and color slot lookup tables rebuilt only when color settings change.
+my @CHAR_VAL = (0) x 256;
+for my $i (0 .. 9) {
+    $CHAR_VAL[ord('0') + $i] = $i * 36;
+}
+for my $i (0 .. 25) {
+    $CHAR_VAL[ord('a') + $i] = ($i + 10) * 36;
+    $CHAR_VAL[ord('A') + $i] = ($i + 10) * 36;
+}
 
-sub get_thread_format {
-    my ($str) = @_;
-    my $n = 0;
-    $str = lc $str;
-    foreach ($str =~ /[0-9a-z]/g) {
-        $n += $nums{$_} * 36;
-    }
-    # Don't copy the list on every call. Fall back to all colors if it is empty
-    # (e.g. a fixed color is set, or every color was filtered out by the
-    # config), otherwise the modulus below dies and irssi unloads the script.
+my @THREAD_COLOR_RAW;
+my @THREAD_COLOR_IRSSI;
+my @THREAD_COLOR_FMT;
+my $THREAD_COLOR_SLOTS = 0;
+
+sub rebuild_thread_color_tables {
+    # Fall back to all colors if selected list is empty (e.g. a fixed color is
+    # set, or every color was filtered out by the config), otherwise modulus
+    # dies and irssi unloads the script.
     my $colors = @thread_id_selected_colors ? \@thread_id_selected_colors : \@all_colors;
     my $color_count = @$colors;
 
-    # We have normal, bold, italic, underline
-    my $allow_bold = Irssi::settings_get_bool('matterircd_complete_thread_id_allow_bold');
-    my $allow_italic = Irssi::settings_get_bool('matterircd_complete_thread_id_allow_italic');
-    my $allow_underline = Irssi::settings_get_bool('matterircd_complete_thread_id_allow_underline');
-    my @classes_prepend;
-    push @classes_prepend, "\x02" if $allow_bold;
-    push @classes_prepend, "\x1d" if $allow_italic;
-    push @classes_prepend, "\x1f" if $allow_underline;
-    my $classes = 1 + @classes_prepend;
-    $n = $n % ($color_count * $classes);
-    my $random = $n;
-    my $prepend = "";
-    if ($classes == 4 and $n >= $color_count*3) {
-        $n -= $color_count*3;
-        $prepend = $classes_prepend[2];
-    } elsif ($classes >= 3 and $n >= $color_count*2) {
-        $n -= $color_count*2;
-        $prepend = $classes_prepend[1];
-    } elsif ($classes >= 2 and $n >= $color_count) {
-        $n -= $color_count;
-        $prepend = $classes_prepend[0];
+    my @prepends = ('');
+    my @fmt_mods = ('');
+    if ($CFG_THREAD_ID_ALLOW_BOLD)      { push @prepends, "\x02"; push @fmt_mods, '%_'; }
+    if ($CFG_THREAD_ID_ALLOW_ITALIC)    { push @prepends, "\x1d"; push @fmt_mods, '%I'; }
+    if ($CFG_THREAD_ID_ALLOW_UNDERLINE) { push @prepends, "\x1f"; push @fmt_mods, '%U'; }
+
+    my @irssi_codes = map {
+        my $c = xcolor_to_irssi($_);
+        ($c =~ /^\cD/ ? '' : "\x03") . $c;
+    } @$colors;
+
+    @THREAD_COLOR_RAW   = ();
+    @THREAD_COLOR_IRSSI = ();
+    @THREAD_COLOR_FMT   = ();
+
+    for my $cls (0 .. $#prepends) {
+        my $pre = $prepends[$cls];
+        my $mod = $fmt_mods[$cls];
+        for my $i (0 .. $color_count - 1) {
+            my $idx = $i - 1;
+            my $col = $colors->[$idx];
+            push @THREAD_COLOR_RAW,   [$col, $pre];
+            push @THREAD_COLOR_IRSSI, $pre . $irssi_codes[$idx];
+            push @THREAD_COLOR_FMT,   "${mod}%X${col}";
+        }
     }
-    $n = $colors->[$n-1];
-    return $n, $prepend;
+    $THREAD_COLOR_SLOTS = scalar @THREAD_COLOR_IRSSI;
+}
+
+sub _thread_color_slot {
+    my $n = 0;
+    $n += $CHAR_VAL[$_] for unpack('C0C*', $_[0]);
+    return $n % $THREAD_COLOR_SLOTS;
+}
+
+sub get_thread_format {
+    return @{$THREAD_COLOR_RAW[_thread_color_slot($_[0])]};
 }
 
 sub thread_color {
-    my ($str) = @_;
-    my ($n, $prepend) = get_thread_format($str);
-    # Pick the color in the allowed_color list.
-    # n should be comprised between 1 and the array length.
-    $n = xcolor_to_irssi($n);
-    $n = $prepend . ($n =~ /^\cD/ ? "" : "\x03") . $n;
-    return $n;
+    return $THREAD_COLOR_IRSSI[_thread_color_slot($_[0])];
 }
 
 sub mirc_color_to_format {
     my ($num) = @_;
-    return '' unless defined $num && $num =~ /^\d{1,2}$/;
+    return '' unless defined $num && $num =~ /^\d{1,2}\z/;
     $num = int($num);
     return '' if $num < 0 || $num > 98;
     return $MIRC16_TO_FORMAT[$num] if $num < 16;
-    if (Irssi::settings_get_bool('colors_ansi_24bit')) {
+    if ($CFG_COLORS_ANSI_24BIT) {
         return '%Z' . $MIRC_EXT_HEX[$num - 16];
     }
     return '%X' . $MIRC_EXT_XCOLOR[$num - 16];
@@ -421,7 +460,7 @@ sub mirc_color_to_format {
 
 sub normalize_mirc_color {
     my ($num) = @_;
-    return undef unless defined $num && $num =~ /^\d{1,2}$/;
+    return undef unless defined $num && $num =~ /^\d{1,2}\z/;
     $num = int($num);
     return undef if $num < 0 || $num > 98;
     return sprintf('%02d', $num);
@@ -429,23 +468,24 @@ sub normalize_mirc_color {
 
 sub get_server_thread_color {
     my ($id, $channel) = @_;
-    return undef unless defined $id && $id ne '';
+    return undef unless defined $id && $id ne '' && %MSGTHREADID_SERVER_COLOR;
     if (defined $channel && exists $MSGTHREADID_SERVER_COLOR{$channel}) {
-        return $MSGTHREADID_SERVER_COLOR{$channel}{$id}
-            if defined $MSGTHREADID_SERVER_COLOR{$channel}{$id};
+        my $ch_colors = $MSGTHREADID_SERVER_COLOR{$channel};
+        return $ch_colors->{$id} if defined $ch_colors->{$id};
         # Match a unique prefix/superstring when user typed a shorter or longer prefix than cached.
         my $found;
-        for my $k (keys %{$MSGTHREADID_SERVER_COLOR{$channel}}) {
-            next unless defined $MSGTHREADID_SERVER_COLOR{$channel}{$k};
-            if (index($k, $id) == 0 || index($id, $k) == 0) {
+        for my $k (keys %$ch_colors) {
+            next unless defined $ch_colors->{$k};
+            if (rindex($k, $id, 0) == 0 || rindex($id, $k, 0) == 0) {
                 return undef if defined $found;
-                $found = $MSGTHREADID_SERVER_COLOR{$channel}{$k};
+                $found = $ch_colors->{$k};
             }
         }
         return $found if defined $found;
     }
-    if ($id !~ /^[0-9a-f]{3}$/) {
+    if ($id !~ /^[0-9a-f]{3}\z/) {
         for my $ch (keys %MSGTHREADID_SERVER_COLOR) {
+            next if defined $channel && $ch eq $channel;
             return $MSGTHREADID_SERVER_COLOR{$ch}{$id}
                 if defined $MSGTHREADID_SERVER_COLOR{$ch}{$id};
         }
@@ -455,14 +495,13 @@ sub get_server_thread_color {
 
 sub resolve_thread_color {
     my ($id, $channel, $srv_color) = @_;
-    if (!Irssi::settings_get_bool('matterircd_complete_thread_id_colors')) {
+    if (!$CFG_THREAD_ID_COLORS) {
         my $c = normalize_mirc_color($srv_color);
         $c = get_server_thread_color($id, $channel) unless defined $c;
         return defined($c) ? "\x03${c}" : '';
     }
-    my $fixed_color = Irssi::settings_get_int('matterircd_complete_thread_id_color');
-    if ($fixed_color != -1) {
-        return sprintf("\x03%02d", $fixed_color);
+    if ($CFG_THREAD_ID_COLOR != -1) {
+        return $CFG_FIXED_COLOR_IRC;
     }
     return thread_color($id);
 }
@@ -472,18 +511,38 @@ sub resolve_thread_color {
 # without leading '$', plus transparent short prefixes),
 # Slack (34-80 char), Mattermost (26-char), Rocket.Chat (17-char),
 # MSTeams (16-char), Google Chat (11-char), Signal/WhatsApp, and legacy 3-hex.
-my $MATRIX_V1_ID_RE = qr/\$?[0-9A-Za-z\-_\.\+\/]+:(?:\[[0-9A-Fa-f:.]{2,45}\]|[0-9A-Za-z.-]+)(?::[0-9]{1,5})?/;
-my $THREAD_ID_CANONICAL_RE = qr/\$?[0-9A-Za-z\-_\.\+\/]{43}|$MATRIX_V1_ID_RE|[0-9a-v]{34,80}|[0-9a-z]{26}|[0-9A-Za-z]{17}|[0-9a-v]{16}|[0-9A-Za-z_-]{11}/;
-my $THREAD_ID_RE = qr/(?:$THREAD_ID_CANONICAL_RE|\$?[0-9A-Za-z\-_\.\+\/]{2,80})(?:…)?(?![0-9A-Za-z\-_\.\+\/]|…)/;
+my $MATRIX_V1_ID_RE = qr/\$?[0-9A-Za-z\-_\.\+\/]++:(?:\[[0-9A-Fa-f:.]{2,45}\]|[0-9A-Za-z.-]++)(?::[0-9]{1,5})?/;
+my $THREAD_ID_CANONICAL_RE = qr/[0-9a-z]{26}|\$?[0-9A-Za-z\-_\.\+\/]{43}|[0-9a-v]{34,80}|[0-9A-Za-z]{17}|[0-9a-v]{16}|[0-9A-Za-z_-]{11}|$MATRIX_V1_ID_RE/;
+my $THREAD_ID_CANONICAL_FULL_RE = qr/^(?:$THREAD_ID_CANONICAL_RE)\z/;
+my $THREAD_ID_CANONICAL_OR_3HEX_RE = qr/^(?:$THREAD_ID_CANONICAL_RE|[0-9a-f]{3})\z/;
+my $THREAD_ID_RE = qr/(?:\$?[0-9A-Za-z\-_\.\+\/]{2,80}+(?![0-9A-Za-z\-_\.\+\/:])|$MATRIX_V1_ID_RE|\$?[0-9A-Za-z\-_\.\+\/]{2,80}+)(?:…)?(?![0-9A-Za-z\-_\.\+\/]|…)/;
+my $THREAD_ID_FULL_RE = qr/^(?:$THREAD_ID_RE)\z/;
 my $THREAD_ID_ANY_RE = qr/$THREAD_ID_RE|[0-9a-f]{3}/;
+my $THREAD_ID_ANY_FULL_RE = qr/^(?:$THREAD_ID_ANY_RE)\z/;
 my $THREAD_ID_PARTIAL_RE = qr/(?:$MATRIX_V1_ID_RE|\$[0-9A-Za-z\-_\.\+\/]{1,43}|[0-9a-v]{44,80}|[0-9A-Za-z\-_\.\+\/]{1,43})(?:…)?/;
 my %MSGTHREADID_SERVER_SHORT;
+
+sub rebuild_reply_prefix_regexes {
+    my $override = $CFG_OVERRIDE_REPLY_PREFIX;
+    my @prefixes = ('->', '↪');
+    if (defined($override) && $override ne '' && $override ne '->' && $override ne '↪') {
+        unshift(@prefixes, $override);
+    }
+    my $rp_re = join('|', map { quotemeta($_) } @prefixes);
+    return if defined($RE_MSG_THREAD_AT) && $rp_re eq $REPLY_PREFIX_RE_STR;
+
+    $REPLY_PREFIX_RE_STR      = $rp_re;
+    $RE_MSG_THREAD_AT         = qr/(?:\x03(\d{1,2}))?\[($rp_re|[^\]\s\@,\x03]+)?\@\@($THREAD_ID_RE)(?:,(?:\x03(\d{1,2}))?\@\@($THREAD_ID_RE)(?(4)(?:\x03(?:\d{1,2})?)?))?\](?(1)(?:\x0f|\x03(?!\d))?)/;
+    $RE_MSG_THREAD_3HEX       = qr/(?:\x03(\d{1,2}))?\[($rp_re)?([0-9a-f]{3})(?:,(?:\x03(\d{1,2}))?([0-9a-f]{3})(?(4)(?:\x03(?:\d{1,2})?)?))?\](?(1)(?:\x0f|\x03(?!\d))?)/;
+    $RE_MSG_THREAD_3HEX_START = qr/^(?:\x03(\d{1,2}))?\[(?:$rp_re)?([0-9a-f]{3})\](?(1)(?:\x0f|\x03(?!\d))?)/;
+    $RE_MSG_THREAD_3HEX_END   = qr/(?:\x03(\d{1,2}))?\[(?:$rp_re)?([0-9a-f]{3})\](?(1)(?:\x0f|\x03(?!\d))?)\s*$/;
+}
 
 sub is_server_short_id {
     my ($target, $id) = @_;
     return 0 unless defined $id && length($id);
     return 1 if defined $target && $MSGTHREADID_SERVER_SHORT{$target} && $MSGTHREADID_SERVER_SHORT{$target}{$id};
-    return 0 if $id =~ /^(?:$THREAD_ID_CANONICAL_RE|[0-9a-f]{3})$/;
+    return 0 if $id =~ $THREAD_ID_CANONICAL_OR_3HEX_RE;
     return 1;
 }
 # Quote-in-reply prefix: '>' with optional length modifier (e.g. >5l, >6w, >10c).
@@ -516,7 +575,7 @@ sub cmd_matterircd_complete_thread_id_get_color {
 
     if ($wi && ($wi->{type} eq 'CHANNEL' || $wi->{type} eq 'QUERY')) {
         my ($full_id, $match_count) = msgthreadid_find($wi->{name}, $id);
-        if (!$full_id && $id =~ /^(?:$THREAD_ID_ANY_RE)$/) {
+        if (!$full_id && $id =~ $THREAD_ID_ANY_FULL_RE) {
             $full_id = $id;
             $match_count = 1;
         }
@@ -529,7 +588,7 @@ sub cmd_matterircd_complete_thread_id_get_color {
 
     my $channel = ($wi && ($wi->{type} eq 'CHANNEL' || $wi->{type} eq 'QUERY')) ? $wi->{name} : undef;
 
-    if (!Irssi::settings_get_bool('matterircd_complete_thread_id_colors')) {
+    if (!$CFG_THREAD_ID_COLORS) {
         my $srv_color = get_server_thread_color($id, $channel);
         if (defined $srv_color) {
             _wi_print($wi, "Server thread color for \x03${srv_color}${id}\x03 is IRC color ${srv_color}");
@@ -549,6 +608,8 @@ Irssi::command_bind('matterircd_complete_thread_id_get_color', 'cmd_matterircd_c
 # rather than on every message/keypress/completion.
 my $CHATNETS_RAW;
 my %CHATNETS;
+my $CHATNETS_ALL = 0;
+my %CHATNET_BY_TAG;
 
 sub chatnet_enabled {
     my ($server_or_chatnet) = @_;
@@ -557,14 +618,25 @@ sub chatnet_enabled {
 
     if (!defined($CHATNETS_RAW)) {
         $CHATNETS_RAW = Irssi::settings_get_str('matterircd_complete_networks');
-        %CHATNETS = map { lc($_) => 1 } split(/\s+/, $CHATNETS_RAW);
+        %CHATNETS = map { lc($_) => 1 } split(' ', $CHATNETS_RAW);
+        $CHATNETS_ALL = exists $CHATNETS{'*'} ? 1 : 0;
+        %CHATNET_BY_TAG = ();
     }
-    return 1 if exists $CHATNETS{'*'};
+    return 1 if $CHATNETS_ALL;
+    return 0 unless %CHATNETS;
 
     if (ref($server_or_chatnet)) {
-        return 1 if defined $server_or_chatnet->{chatnet} && exists $CHATNETS{lc($server_or_chatnet->{chatnet})};
-        return 1 if defined $server_or_chatnet->{tag}     && exists $CHATNETS{lc($server_or_chatnet->{tag})};
-        return 0;
+        my $tag = $server_or_chatnet->{tag};
+        if (defined $tag && $tag ne '') {
+            return $CHATNET_BY_TAG{$tag} if exists $CHATNET_BY_TAG{$tag};
+            my $cn = $server_or_chatnet->{chatnet};
+            my $enabled = (defined $cn && exists $CHATNETS{lc($cn)})
+                       || exists $CHATNETS{lc($tag)} ? 1 : 0;
+            $CHATNET_BY_TAG{$tag} = $enabled;
+            return $enabled;
+        }
+        my $cn = $server_or_chatnet->{chatnet};
+        return (defined $cn && exists $CHATNETS{lc($cn)}) ? 1 : 0;
     }
 
     return exists $CHATNETS{lc($server_or_chatnet)};
@@ -579,8 +651,9 @@ sub nick_ignored {
 
     if (!defined($NICK_IGNORE_RAW)) {
         $NICK_IGNORE_RAW = Irssi::settings_get_str('matterircd_complete_nick_ignore');
-        %NICK_IGNORE = map { $_ => 1 } split(/\s+/, $NICK_IGNORE_RAW);
+        %NICK_IGNORE = map { $_ => 1 } split(' ', $NICK_IGNORE_RAW);
     }
+    return 0 unless %NICK_IGNORE;
     return exists $NICK_IGNORE{$nick};
 }
 
@@ -593,10 +666,13 @@ sub channel_dont_ignore {
 
     if (!defined($CHANNEL_DONT_IGNORE_RAW)) {
         $CHANNEL_DONT_IGNORE_RAW = Irssi::settings_get_str('matterircd_complete_channel_dont_ignore');
-        %CHANNEL_DONT_IGNORE = map { lc($_) => 1 } split(/\s+/, $CHANNEL_DONT_IGNORE_RAW);
+        %CHANNEL_DONT_IGNORE = map { lc($_) => 1 } split(' ', $CHANNEL_DONT_IGNORE_RAW);
     }
+    return 0 unless %CHANNEL_DONT_IGNORE;
     return exists $CHANNEL_DONT_IGNORE{lc($target)};
 }
+
+my %SERVICE_NICKS = map { $_ => 1 } qw(mattermost matrix slack msteams googlechat rocketchat signal whatsapp);
 
 sub update_msgthreadid {
     my($server, $msg, $nick, $address, $target) = @_;
@@ -605,22 +681,31 @@ sub update_msgthreadid {
 
     # Only signal_continue() for messages we changed. Every call leaks a
     # little memory in irssi's perl bindings and most messages are untouched.
-    my $orig_msg = $msg;
+    my $changed = 0;
 
     # Replace tabs with spaces.
     # https://github.com/irssi/irssi/issues/1499
-    $msg =~ s/\t/        /g if index($msg, "\t") != -1;
+    if (index($msg, "\t") != -1) {
+        $msg =~ s/\t/        /g;
+        $changed = 1;
+    }
 
     # Work around irssi's lack of support for modern IRC hex colors
     # https://github.com/irssi/irssi/issues/1508
-    $msg = hex_to_ansi($msg);
+    if (index($msg, "\x04") != -1) {
+        $msg = hex_to_ansi($msg);
+        $changed = 1;
+    }
 
     # Work around irssi's lack of support for modern IRC strikethrough
     # https://github.com/irssi/irssi/issues/1589
-    $msg = strikethrough_to_ansi($msg);
+    if (index($msg, "\x1e") != -1) {
+        $msg = strikethrough_to_ansi($msg);
+        $changed = 1;
+    }
 
     if (index($msg, '[') == -1) {
-        Irssi::signal_continue($server, $msg, $nick, $address, $target) if $msg ne $orig_msg;
+        Irssi::signal_continue($server, $msg, $nick, $address, $target) if $changed;
         return;
     }
 
@@ -629,36 +714,39 @@ sub update_msgthreadid {
     my $msgpostid = '';
     my $srv_thread_color;
     my $srv_post_color;
-    my $reply_prefix = Irssi::settings_get_str('matterircd_complete_override_reply_prefix');
-    my $rp_re = reply_prefix_re();
+    my $reply_prefix = $CFG_OVERRIDE_REPLY_PREFIX;
     my $thread_m_style = 0;
+    my ($match_start, $match_len);
 
-    if ($msg =~ s/(?:\x03(\d{1,2}))?\[($rp_re|[^\]\s\@,\x03]+)?\@\@($THREAD_ID_RE)(?:,(?:\x03(\d{1,2}))?\@\@($THREAD_ID_RE)(?(4)(?:\x03(?:\d{1,2})?)?))?\](?(1)(?:\x0f|\x03(?!\d))?)/\@\@PLACEHOLDER\@\@/) {
+    if (index($msg, '@@') != -1 && $msg =~ $RE_MSG_THREAD_AT) {
+        $match_start = $-[0];
+        $match_len = $+[0] - $-[0];
         $srv_thread_color = $1;
         $prefix = (defined($reply_prefix) && $reply_prefix ne '') ? $reply_prefix : $2 if defined($2) && $2 ne '';
         $msgthreadid = $3;
         $srv_post_color = $4;
-        $msgpostid = $5 ? $5 : '';
-    } elsif ($msg =~ s/(?:\x03(\d{1,2}))?\[($rp_re)?([0-9a-f]{3})(?:,(?:\x03(\d{1,2}))?([0-9a-f]{3})(?(4)(?:\x03(?:\d{1,2})?)?))?\](?(1)(?:\x0f|\x03(?!\d))?)/\@\@PLACEHOLDER\@\@/) {
+        $msgpostid = defined($5) ? $5 : '';
+    } elsif ($msg =~ $RE_MSG_THREAD_3HEX) {
+        $match_start = $-[0];
+        $match_len = $+[0] - $-[0];
         $srv_thread_color = $1;
         $prefix = (defined($reply_prefix) && $reply_prefix ne '') ? $reply_prefix : $2 if defined($2) && $2 ne '';
         $msgthreadid = $3;
         $srv_post_color = $4;
-        $msgpostid = $5 ? $5 : '';
+        $msgpostid = defined($5) ? $5 : '';
         $thread_m_style = 1;
     }
     if (not $msgthreadid) {
-        Irssi::signal_continue($server, $msg, $nick, $address, $target) if $msg ne $orig_msg;
+        Irssi::signal_continue($server, $msg, $nick, $address, $target) if $changed;
         return;
     }
 
     my $channel_key = (defined($target) && (substr($target, 0, 1) eq '#' || $nick eq $server->{nick})) ? $target : $nick;
-    my $internal_colors = Irssi::settings_get_bool('matterircd_complete_thread_id_colors');
-    (my $thread_color_key = $msgthreadid) =~ s/…$//;
+    (my $thread_color_key = $msgthreadid) =~ s/…\z//;
     my $thread_color = resolve_thread_color($thread_color_key, $channel_key, $srv_thread_color);
     my $post_color = '';
     if ($msgpostid ne '') {
-        (my $post_color_key = $msgpostid) =~ s/…$//;
+        (my $post_color_key = $msgpostid) =~ s/…\z//;
         my $eff_srv_post_color = defined($srv_post_color) ? $srv_post_color : $srv_thread_color;
         $post_color = resolve_thread_color($post_color_key, $channel_key, $eff_srv_post_color);
         $post_color = '' if $post_color eq $thread_color;
@@ -666,16 +754,16 @@ sub update_msgthreadid {
 
     # Show that message is reply to a thread. (backwards compatibility
     # when matterircd doesn't show reply)
-    if ((not $prefix) && ($msg =~ /\(re \@.*\)/)) {
+    if ((not $prefix) && index($msg, '(re @') != -1 && ($msg =~ /\(re \@.*\)/)) {
         $prefix = $reply_prefix;
     }
 
-    if (not Irssi::settings_get_bool('matterircd_complete_shorten_message_thread_id_hide_prefix')) {
+    if (not $CFG_HIDE_PREFIX) {
         $prefix = "${prefix}\@\@";
     }
 
-    my $len = Irssi::settings_get_int('matterircd_complete_shorten_message_thread_id');
-    if (($len > 0) && ($len < 25) && ($nick !~ /^(?:mattermost|matrix|slack|msteams|googlechat|rocketchat|signal|whatsapp)$/) && ($thread_m_style != 1)) {
+    my $len = $CFG_SHORTEN_LEN;
+    if (($len > 0) && ($len < 25) && (!$SERVICE_NICKS{$nick}) && ($thread_m_style != 1)) {
         # Shorten to length configured. We use unicode ellipsis (...)
         # here to both allow word selection to just select parts of
         # the message/thread ID when copying & pasting and save on
@@ -684,19 +772,25 @@ sub update_msgthreadid {
         $msgpostid   = shorten_thread_id($msgpostid, $len) if $msgpostid ne '';
     }
 
-    my $reset_code = $internal_colors ? "\x0f" : "\x03";
+    my $reset_code = $CFG_THREAD_ID_COLORS ? "\x0f" : "\x03";
     my $color_end = ($thread_color ne '') ? $reset_code : '';
 
+    my $replacement;
     if ($msgpostid eq '') {
-        $msg =~ s/\@\@PLACEHOLDER\@\@/${thread_color}[${prefix}${msgthreadid}]${color_end}/;
+        $replacement = "${thread_color}[${prefix}${msgthreadid}]${color_end}";
     } elsif ($post_color ne '') {
         my $restore_color = ($thread_color ne '') ? $thread_color : $reset_code;
-        $msg =~ s/\@\@PLACEHOLDER\@\@/${thread_color}[${prefix}${msgthreadid},${post_color}${msgpostid}${restore_color}]${color_end}/;
+        $replacement = "${thread_color}[${prefix}${msgthreadid},${post_color}${msgpostid}${restore_color}]${color_end}";
     } else {
-        $msg =~ s/\@\@PLACEHOLDER\@\@/${thread_color}[${prefix}${msgthreadid},${msgpostid}]${color_end}/;
+        $replacement = "${thread_color}[${prefix}${msgthreadid},${msgpostid}]${color_end}";
     }
 
-    Irssi::signal_continue($server, $msg, $nick, $address, $target) if $msg ne $orig_msg;
+    if (substr($msg, $match_start, $match_len) ne $replacement) {
+        substr($msg, $match_start, $match_len, $replacement);
+        $changed = 1;
+    }
+
+    Irssi::signal_continue($server, $msg, $nick, $address, $target) if $changed;
 }
 Irssi::signal_add_last('message irc action', 'update_msgthreadid');
 Irssi::signal_add_last('message irc notice', 'update_msgthreadid');
@@ -706,13 +800,11 @@ Irssi::signal_add_last('message public', 'update_msgthreadid');
 sub cache_store {
     my ($cache_ref, $item, $cache_size) = @_;
 
-    return unless $item ne '';
+    return 0 unless $item ne '';
 
-    my $changed = 0;
-    if (($cache_ref->[0]) && ($cache_ref->[0] eq $item)) {
-        return $changed;
+    if (defined($cache_ref->[0]) && ($cache_ref->[0] eq $item)) {
+        return 0;
     }
-    $changed = 1;
 
     # Insert item in cache early to ensure there isn't a read then
     # update/modify race where the item doesn't currently exist in the
@@ -726,16 +818,17 @@ sub cache_store {
     my $limit = 16;
     my $max = ($#$cache_ref < $limit)? $#$cache_ref : $limit;
     for my $i (1 .. $max) {
-        if (($cache_ref->[$i]) && ($cache_ref->[$i] eq $item)) {
+        if (defined($cache_ref->[$i]) && ($cache_ref->[$i] eq $item)) {
             splice(@$cache_ref, $i, 1);
+            last;
         }
     }
 
     if (($cache_size > 0) && (scalar(@$cache_ref) > $cache_size)) {
-        pop(@$cache_ref);
+        splice(@$cache_ref, $cache_size);
     }
 
-    return $changed;
+    return 1;
 }
 
 
@@ -747,6 +840,9 @@ sub cache_store {
 
 
 Irssi::settings_add_int('matterircd_complete', 'matterircd_complete_message_thread_id_cache_size', 128);
+
+my $CACHE_DIRTY = 0;
+my $last_preview_key;
 
 my %MSGTHREADID_CACHE;
 my %MSGTHREADID_LAST_NICK;
@@ -838,7 +934,7 @@ sub cmd_last_message_permalink {
     if (defined $target_id && length $target_id) {
         $target_id =~ s/…$//;
         my ($full_id, $match_count) = msgthreadid_find($channel, $target_id);
-        if (!$full_id && $target_id =~ /^(?:$THREAD_ID_RE)$/) {
+        if (!$full_id && $target_id =~ $THREAD_ID_FULL_RE) {
             $full_id = $target_id;
             $match_count = 1;
         }
@@ -906,7 +1002,7 @@ sub cmd_message_thread_id_search {
     my ($data, $server, $wi) = @_;
 
     return unless chatnet_enabled($server);
-    return unless Irssi::settings_get_int('matterircd_complete_message_thread_id_cache_size');
+    return unless $CFG_MSGTHREADID_CACHE_SIZE;
     return unless ref $wi and ($wi->{type} eq 'CHANNEL' or $wi->{type} eq 'QUERY');
     return unless exists($MSGTHREADID_CACHE{$wi->{name}});
 
@@ -947,19 +1043,16 @@ sub cmd_message_thread_id_search {
     }
 
     if ($msgthreadid) {
-        my $len = Irssi::settings_get_int('matterircd_complete_message_thread_id_min')
-            || Irssi::settings_get_int('matterircd_complete_shorten_message_thread_id');
+        my $len = $CFG_THREAD_ID_MIN || $CFG_SHORTEN_LEN;
 
-        my $thread_m_style = ($msgthreadid =~ /^[0-9a-f]{3}$/) ? 1 : 0;
+        my $thread_m_style = ($msgthreadid =~ /^[0-9a-f]{3}\z/) ? 1 : 0;
         my $insert_id = $msgthreadid;
 
         if (($len > 0) && ($len < 25) && ($thread_m_style != 1)) {
             my $full_len = length($msgthreadid);
             my $target = $wi->{name};
-            my @other_ids = grep { $_ ne $msgthreadid } (
-                @{$MSGTHREADID_CACHE{$target} // []},
-                @{$MSGTHREADID_MOST_RECENT_CACHE{$target} // []}
-            );
+            my $main_list   = $MSGTHREADID_CACHE{$target};
+            my $recent_list = $MSGTHREADID_MOST_RECENT_CACHE{$target};
 
             my $offset = thread_id_prefix_offset($msgthreadid);
             my $cur_len = $len + $offset;
@@ -968,11 +1061,16 @@ sub cmd_message_thread_id_search {
             while ($cur_len < $full_len) {
                 my $prefix = substr($msgthreadid, 0, $cur_len);
                 my $collision = 0;
-                for my $other (@other_ids) {
-                    if (index($other, $prefix) == 0) {
-                        $collision = 1;
-                        last;
+                for my $list ($main_list, $recent_list) {
+                    next unless $list;
+                    for my $other (@$list) {
+                        next if $other eq $msgthreadid;
+                        if (rindex($other, $prefix, 0) == 0) {
+                            $collision = 1;
+                            last;
+                        }
                     }
+                    last if $collision;
                 }
                 last unless $collision;
                 $cur_len++;
@@ -1020,10 +1118,10 @@ sub cmd_message_thread_id_last {
 
     # Irssi's /last (lastlog) searches the visible window scrollback text.
     # We must search for the shortened prefix that actually appears on screen.
-    my $len = Irssi::settings_get_int('matterircd_complete_shorten_message_thread_id');
-    my $thread_m_style = ($id =~ /^[0-9a-f]{3}$/) ? 1 : 0;
+    my $len = $CFG_SHORTEN_LEN;
+    my $thread_m_style = ($id =~ /^[0-9a-f]{3}\z/) ? 1 : 0;
     my $search_id = $id;
-    my ($full_id) = msgthreadid_find($target, $search_id);
+    my $full_id = msgthreadid_find($target, $search_id);
     if ($full_id) {
         if (substr($full_id, 0, 1) eq '$' && substr($search_id, 0, 1) ne '$') {
             $search_id = "\$${search_id}";
@@ -1047,12 +1145,6 @@ sub cmd_message_thread_id_last {
     queue_thread_preview();
 }
 Irssi::command_bind('message_thread_id_last', 'cmd_message_thread_id_last');
-
-Irssi::signal_add('window changed', sub {
-    $MSGTHREADID_CACHE_SEARCH_ENABLED = 0;
-    @MSGTHREADID_CACHE_COMBINED = ();
-    $MSGTHREADID_CACHE_INDEX = 0;
-});
 
 our $current_thread_preview = '';
 our $current_thread_preview_full = '';
@@ -1110,6 +1202,7 @@ sub signal_gui_key_pressed_msgthreadid {
         $O_PRESSED = 0;
 
         if ($current_thread_preview ne '' || $current_thread_preview_full ne '') {
+            $last_preview_key = undef;
             $current_thread_preview = '';
             $current_thread_preview_full = '';
             Irssi::statusbar_items_redraw('matterircd_thread');
@@ -1144,7 +1237,7 @@ sub signal_complete_word_msgthread_id {
     my ($complist, $window, $word, $linestart, $want_space) = @_;
 
     return unless chatnet_enabled($window->{active_server});
-    return unless Irssi::settings_get_int('matterircd_complete_message_thread_id_cache_size');
+    return unless $CFG_MSGTHREADID_CACHE_SIZE;
     return if (substr($word, 0, 1) eq '@' and substr($word, 0, 2) ne '@@');
     return unless $window->{active} and ($window->{active}->{type} eq 'CHANNEL' || $window->{active}->{type} eq 'QUERY');
 
@@ -1165,13 +1258,16 @@ sub signal_complete_word_msgthread_id {
 
     my $quote_prefix = '';
     my $has_at_prefix = 0;
+    my $linestart_at_dollar = defined($linestart) && $linestart =~ /\@\@\$\z/ ? 1 : 0;
+    my $linestart_at        = !$linestart_at_dollar && defined($linestart) && $linestart =~ /\@\@\z/ ? 1 : 0;
+
     if ($word =~ s/^($QUOTE_PREFIX_RE)\@\@//) {
         $quote_prefix = $1;
         $has_at_prefix = 1;
     } elsif (substr($word, 0, 2) eq '@@') {
         $word = substr($word, 2);
         $has_at_prefix = 1;
-    } elsif (defined($linestart) && $linestart =~ /\@\@\$?$/) {
+    } elsif ($linestart_at_dollar || $linestart_at) {
         $has_at_prefix = 1;
     }
 
@@ -1180,7 +1276,7 @@ sub signal_complete_word_msgthread_id {
     if (substr($word, 0, 1) eq '$') {
         $word = substr($word, 1);
         $has_dollar = 1;
-    } elsif (defined($linestart) && $linestart =~ /\@\@\$$/) {
+    } elsif ($linestart_at_dollar) {
         $has_dollar = 1;
     }
 
@@ -1193,59 +1289,73 @@ sub signal_complete_word_msgthread_id {
         || $linestart =~ /^\s*(?:(?:$QUOTE_PREFIX_RE)?\@\@\$?)?$/
         || ($quote_prefix ne '' && $linestart =~ /^\s*\@\@(?:$THREAD_ID_PARTIAL_RE|$HISTORY_ID_RE)$/)
         || $linestart =~ /^\s*\@\@(?:$THREAD_ID_PARTIAL_RE|$HISTORY_ID_RE)\s+$QUOTE_PREFIX_RE\@\@\$?$/);
-    my $min_len = 0;
-    if ($is_reply) {
-        $min_len = Irssi::settings_get_int('matterircd_complete_message_thread_id_min')
-            || Irssi::settings_get_int('matterircd_complete_shorten_message_thread_id');
-    }
+    my $min_len = $is_reply ? ($CFG_THREAD_ID_MIN || $CFG_SHORTEN_LEN) : 0;
 
     my %seen;
-    my @candidates = (
-        @{$MSGTHREADID_MOST_RECENT_CACHE{$target} // []},
-        @{$MSGTHREADID_CACHE{$target} // []}
-    );
+    my @candidates;
+    for my $list ($MSGTHREADID_MOST_RECENT_CACHE{$target}, $MSGTHREADID_CACHE{$target}) {
+        next unless $list;
+        for my $id (@$list) {
+            push(@candidates, $id) unless $seen{$id}++;
+        }
+    }
 
+    # Pre-bucket candidates by their base prefix length so collision checks are
+    # O(1) for the common non-colliding case instead of O(N^2).
+    my %prefix_buckets;
+    my $do_shorten = ($min_len > 0 && $min_len < 25) ? 1 : 0;
+    if ($do_shorten) {
+        for my $id (@candidates) {
+            my $base_len = $min_len + (substr($id, 0, 1) eq '$' ? 1 : 0);
+            push(@{$prefix_buckets{substr($id, 0, $base_len)}}, $id);
+        }
+    }
+
+    my $raw_word_len = length($word);
     foreach my $msgthread_id (@candidates) {
-        next if $seen{$msgthread_id}++;
+        my $is_matrix = (substr($msgthread_id, 0, 1) eq '$') ? 1 : 0;
         # Preserve Matrix ID filtering when the user explicitly typed '$'
-        next if $has_dollar && substr($msgthread_id, 0, 1) ne '$';
+        next if $has_dollar && !$is_matrix;
 
-        # Strip leading '$' for comparison
-        my $clean_id = (substr($msgthread_id, 0, 1) eq '$') ? substr($msgthread_id, 1) : $msgthread_id;
-        next unless index($clean_id, $word) == 0;
+        # Match against the ID ignoring any leading '$'
+        if ($raw_word_len) {
+            my $matched = $is_matrix
+                ? (rindex($msgthread_id, $word, 1) == 1)
+                : (rindex($msgthread_id, $word, 0) == 0);
+            next unless $matched;
+        }
 
         my $insert_id = $msgthread_id;
-        my $thread_m_style = ($msgthread_id =~ /^[0-9a-f]{3}$/) ? 1 : 0;
 
-        if (($min_len > 0) && ($min_len < 25) && ($thread_m_style != 1)) {
-            my $is_matrix = (substr($msgthread_id, 0, 1) eq '$') ? 1 : 0;
-            my $offset = thread_id_prefix_offset($msgthread_id);
-            my $word_len = $is_matrix ? (length($word) + 1) : length($word);
-            my $target_len = $min_len + $offset;
+        if ($do_shorten && $msgthread_id !~ /^[0-9a-f]{3}\z/) {
+            my $target_len = $min_len + $is_matrix;
+            my $word_len = $raw_word_len + $is_matrix;
             my $len = ($word_len > $target_len) ? $word_len : $target_len;
             my $full_len = length($msgthread_id);
 
-            while ($len < $full_len) {
-                my $prefix = substr($msgthread_id, 0, $len);
-                my $collision = 0;
-                for my $other (@candidates) {
-                    next if $other eq $msgthread_id;
-                    if (index($other, $prefix) == 0) {
-                        $collision = 1;
-                        last;
+            my $bucket = $prefix_buckets{substr($msgthread_id, 0, $target_len)};
+            if ($bucket && @$bucket > 1) {
+                while ($len < $full_len) {
+                    my $prefix = substr($msgthread_id, 0, $len);
+                    my $collision = 0;
+                    for my $other (@$bucket) {
+                        next if $other eq $msgthread_id;
+                        if (rindex($other, $prefix, 0) == 0) {
+                            $collision = 1;
+                            last;
+                        }
                     }
+                    last unless $collision;
+                    $len++;
                 }
-                last unless $collision;
-                $len++;
             }
             $insert_id = substr($msgthread_id, 0, $len);
         }
 
         # If Irssi split at '$', $linestart already contains '@@$' (or '>[<N><l|w|c>]@@$'). Only complete the remainder.
-        if (defined($linestart) && $linestart =~ /\@\@\$$/) {
-            my $remainder = (substr($insert_id, 0, 1) eq '$') ? substr($insert_id, 1) : $insert_id;
-            push(@$complist, $remainder);
-        } elsif (defined($linestart) && $linestart =~ /\@\@$/) {
+        if ($linestart_at_dollar) {
+            push(@$complist, $is_matrix ? substr($insert_id, 1) : $insert_id);
+        } elsif ($linestart_at) {
             push(@$complist, $insert_id);
         } else {
             push(@$complist, "${quote_prefix}\@\@${insert_id}");
@@ -1256,15 +1366,49 @@ Irssi::signal_add_last('complete word', 'signal_complete_word_msgthread_id');
 
 my $MSGTHREADID_CACHE_STATS = 0;
 my $MSGTHREADID_MOST_RECENT_CACHE_STATS = 0;
-sub cache_msgthreadid {
-    my($server, $msg, $nick, $address, $target) = @_;
 
-    return unless chatnet_enabled($server);
-    return unless Irssi::settings_get_int('matterircd_complete_message_thread_id_cache_size');
-    return if index($msg, '[') == -1;
+sub _parse_msgthreadid {
+    my ($msg) = @_;
 
-    my @msgids = ();
-    my @msgpost_ids = ();
+    # Mattermost, Matrix, Slack, MSTeams, Google Chat, and Rocket.Chat message/thread IDs.
+    if (index($msg, '@@') != -1 && $msg =~ $RE_MSG_THREAD_AT) {
+        my ($raw_thread_color, $msgthreadid, $raw_post_color, $msgpostid) = ($1, $3, $4, defined($5) ? $5 : '');
+        my $thread_is_short = ($msgthreadid =~ s/…\z//) || ($msgthreadid !~ $THREAD_ID_CANONICAL_FULL_RE) ? 1 : 0;
+        my $post_is_short   = ($msgpostid ne '') && (($msgpostid =~ s/…\z//) || ($msgpostid !~ $THREAD_ID_CANONICAL_FULL_RE)) ? 1 : 0;
+        return (
+            $msgthreadid, $msgpostid,
+            normalize_mirc_color($raw_thread_color),
+            normalize_mirc_color($raw_post_color),
+            $thread_is_short, $post_is_short, 0
+        );
+    }
+    # matterircd generated 3-letter hexadecimal.
+    elsif ($msg =~ $RE_MSG_THREAD_3HEX_START || $msg =~ $RE_MSG_THREAD_3HEX_END) {
+        return ($2, '', normalize_mirc_color($1), undef, 0, 0, 0);
+    }
+    # matterircd generated 3-letter hexadecimal replying to threads.
+    elsif ($msg =~ $RE_MSG_THREAD_3HEX) {
+        my ($raw_thread_color, $msgthreadid, $raw_post_color, $msgpostid) = ($1, $3, $4, defined($5) ? $5 : '');
+        return (
+            $msgthreadid, $msgpostid,
+            normalize_mirc_color($raw_thread_color),
+            normalize_mirc_color($raw_post_color),
+            0, 0, 0
+        );
+    }
+    # matterircd generated 3-letter hexadecimal replying to threads (legacy).
+    elsif (index($msg, '->') != -1 && ($msg =~ $RE_MSG_THREAD_3HEX_LEGACY_START || $msg =~ $RE_MSG_THREAD_3HEX_LEGACY_END)) {
+        return ($2, '', normalize_mirc_color($1), undef, 0, 0, 1);
+    }
+
+    return;
+}
+
+sub _store_msgthreadid_cache {
+    my ($server, $nick, $target, $msgid, $msgpostid, $srv_thread_color, $srv_post_color, $thread_is_short, $post_is_short) = @_;
+
+    my $cache_size = $CFG_MSGTHREADID_CACHE_SIZE;
+    return unless $cache_size;
 
     # Ignore nicks configured to be ignored such as bots.
     if (nick_ignored($nick)) {
@@ -1274,54 +1418,8 @@ sub cache_msgthreadid {
         }
     }
 
-    my ($srv_thread_color, $srv_post_color);
-    my $rp_re = reply_prefix_re();
-    my ($thread_is_short, $post_is_short) = (0, 0);
-
-    # Mattermost, Matrix, Slack, MSTeams, Google Chat, and Rocket.Chat message/thread IDs.
-    if ($msg =~ /(?:\x03(\d{1,2}))?\[(?:$rp_re|[^\]\s\@,\x03]+)?\@\@($THREAD_ID_RE)(?:,(?:\x03(\d{1,2}))?\@\@($THREAD_ID_RE)(?(3)(?:\x03(?:\d{1,2})?)?))?\](?(1)(?:\x0f|\x03(?!\d))?)/) {
-        my ($raw_thread_color, $msgthreadid, $raw_post_color, $msgpostid) = ($1, $2, $3, $4 // '');
-        $thread_is_short = ($msgthreadid =~ s/…$//) || ($msgthreadid !~ /^(?:$THREAD_ID_CANONICAL_RE)$/) ? 1 : 0;
-        $post_is_short   = ($msgpostid ne '') && (($msgpostid =~ s/…$//) || ($msgpostid !~ /^(?:$THREAD_ID_CANONICAL_RE)$/)) ? 1 : 0;
-        $srv_thread_color = normalize_mirc_color($raw_thread_color);
-        $srv_post_color = normalize_mirc_color($raw_post_color);
-
-        if ($msgpostid ne '') {
-            push(@msgpost_ids, $msgpostid);
-        }
-        push(@msgids, $msgthreadid);
-    }
-    # matterircd generated 3-letter hexadecimal.
-    elsif ($msg =~ /^(?:\x03(\d{1,2}))?\[(?:$rp_re)?([0-9a-f]{3})\](?(1)(?:\x0f|\x03(?!\d))?)/
-        || $msg =~ /(?:\x03(\d{1,2}))?\[(?:$rp_re)?([0-9a-f]{3})\](?(1)(?:\x0f|\x03(?!\d))?)\s*$/) {
-        $srv_thread_color = normalize_mirc_color($1);
-        push(@msgids, $2);
-    }
-    # matterircd generated 3-letter hexadecimal replying to threads.
-    elsif ($msg =~ /(?:\x03(\d{1,2}))?\[(?:$rp_re)?([0-9a-f]{3})(?:,(?:\x03(\d{1,2}))?([0-9a-f]{3})(?(3)(?:\x03(?:\d{1,2})?)?))?\](?(1)(?:\x0f|\x03(?!\d))?)/) {
-        my ($raw_thread_color, $msgthreadid, $raw_post_color, $msgpostid) = ($1, $2, $3, $4 // '');
-        $msgthreadid =~ s/…$//;
-        $msgpostid =~ s/…$//;
-        $srv_thread_color = normalize_mirc_color($raw_thread_color);
-        $srv_post_color = normalize_mirc_color($raw_post_color);
-
-        if ($msgpostid ne '') {
-            push(@msgpost_ids, $msgpostid);
-        }
-        push(@msgids, $msgthreadid);
-    }
-    # matterircd generated 3-letter hexadecimal replying to threads (legacy).
-    elsif ($msg =~ /^(?:\x03(\d{1,2}))?\[[0-9a-f]{3}->([0-9a-f]{3})\](?(1)(?:\x0f|\x03(?!\d))?)/
-        || $msg =~ /(?:\x03(\d{1,2}))?\[[0-9a-f]{3}->([0-9a-f]{3})\](?(1)(?:\x0f|\x03(?!\d))?)\s*$/) {
-        $srv_thread_color = normalize_mirc_color($1);
-        push(@msgids, $2);
-    }
-    else {
-        return;
-    }
-
     my $key;
-    if (substr($target, 0, 1) eq '#' || $nick eq $server->{nick}) {
+    if (defined($target) && (substr($target, 0, 1) eq '#' || $nick eq $server->{nick})) {
         # It's a channel, or a self-message in a private query, so use $target
         $key = $target;
     } else {
@@ -1329,51 +1427,66 @@ sub cache_msgthreadid {
         $key = $nick;
     }
 
-    my $cache_size = Irssi::settings_get_int('matterircd_complete_message_thread_id_cache_size');
-
     # Reset the keybind cycle pointer since a new valid message arrived,
     # unless the user is actively cycling through threads with Ctrl+G.
     $MSGTHREADID_CACHE_INDEX = 0 unless $MSGTHREADID_CACHE_SEARCH_ENABLED;
 
-    # Parent / thread IDs only.
-    for my $msgid (@msgids) {
-        if ($thread_is_short) {
-            $MSGTHREADID_SERVER_SHORT{$key}{$msgid} = 1;
-        } else {
-            delete $MSGTHREADID_SERVER_SHORT{$key}{$msgid} if $MSGTHREADID_SERVER_SHORT{$key};
-        }
+    # Parent / thread ID.
+    if ($thread_is_short) {
+        $MSGTHREADID_SERVER_SHORT{$key}{$msgid} = 1;
+    } else {
+        delete $MSGTHREADID_SERVER_SHORT{$key}{$msgid} if $MSGTHREADID_SERVER_SHORT{$key};
+    }
+    if (!defined($MSGTHREADID_LAST_NICK{$key}{$msgid}) || $MSGTHREADID_LAST_NICK{$key}{$msgid} ne $nick) {
         $MSGTHREADID_LAST_NICK{$key}{$msgid} = $nick;
-        $MSGTHREADID_SERVER_COLOR{$key}{$msgid} = $srv_thread_color if defined $srv_thread_color;
-        if ($nick eq $server->{nick}) {
-            $MSGTHREADID_CACHE_SEARCH_RECENT{$key} = $msgid;
-            $MSGTHREADID_CACHE_SEARCH_RECENT_TIME{$key} = time();
-        }
-        if (cache_store(\@{$MSGTHREADID_CACHE{$key}}, $msgid, $cache_size)) {
-            stats_increment(\$MSGTHREADID_CACHE_STATS);
+        $CACHE_DIRTY = 1;
+    }
+    if (defined $srv_thread_color) {
+        if (!defined($MSGTHREADID_SERVER_COLOR{$key}{$msgid}) || $MSGTHREADID_SERVER_COLOR{$key}{$msgid} ne $srv_thread_color) {
+            $MSGTHREADID_SERVER_COLOR{$key}{$msgid} = $srv_thread_color;
+            $CACHE_DIRTY = 1;
         }
     }
+    if ($nick eq $server->{nick}) {
+        $MSGTHREADID_CACHE_SEARCH_RECENT{$key} = $msgid;
+        $MSGTHREADID_CACHE_SEARCH_RECENT_TIME{$key} = time();
+    }
+    if (cache_store(\@{$MSGTHREADID_CACHE{$key}}, $msgid, $cache_size)) {
+        stats_increment(\$MSGTHREADID_CACHE_STATS);
+        $CACHE_DIRTY = 1;
+    }
 
-    # Most recent posts / replies to threads (kept in most-recent cache only).
-    my $eff_srv_post_color = defined($srv_post_color) ? $srv_post_color : $srv_thread_color;
-    for my $msgpostid (@msgpost_ids) {
+    # Most recent post / reply to thread (kept in most-recent cache only).
+    if ($msgpostid ne '') {
+        my $eff_srv_post_color = defined($srv_post_color) ? $srv_post_color : $srv_thread_color;
         if ($post_is_short) {
             $MSGTHREADID_SERVER_SHORT{$key}{$msgpostid} = 1;
         } else {
             delete $MSGTHREADID_SERVER_SHORT{$key}{$msgpostid} if $MSGTHREADID_SERVER_SHORT{$key};
         }
-        $MSGTHREADID_LAST_NICK{$key}{$msgpostid} = $nick;
-        $MSGTHREADID_SERVER_COLOR{$key}{$msgpostid} = $eff_srv_post_color if defined $eff_srv_post_color;
+        if (!defined($MSGTHREADID_LAST_NICK{$key}{$msgpostid}) || $MSGTHREADID_LAST_NICK{$key}{$msgpostid} ne $nick) {
+            $MSGTHREADID_LAST_NICK{$key}{$msgpostid} = $nick;
+            $CACHE_DIRTY = 1;
+        }
+        if (defined $eff_srv_post_color) {
+            if (!defined($MSGTHREADID_SERVER_COLOR{$key}{$msgpostid}) || $MSGTHREADID_SERVER_COLOR{$key}{$msgpostid} ne $eff_srv_post_color) {
+                $MSGTHREADID_SERVER_COLOR{$key}{$msgpostid} = $eff_srv_post_color;
+                $CACHE_DIRTY = 1;
+            }
+        }
         if (cache_store(\@{$MSGTHREADID_MOST_RECENT_CACHE{$key}}, $msgpostid, $cache_size)) {
             stats_increment(\$MSGTHREADID_MOST_RECENT_CACHE_STATS);
+            $CACHE_DIRTY = 1;
         }
     }
 
     # Include parent/thread ID in most recent, right at the beginning for more accurate auto completion
-    for my $msgid (@msgids) {
-        if (cache_store(\@{$MSGTHREADID_MOST_RECENT_CACHE{$key}}, $msgid, $cache_size)) {
-            stats_increment(\$MSGTHREADID_MOST_RECENT_CACHE_STATS);
-        }
+    if (cache_store(\@{$MSGTHREADID_MOST_RECENT_CACHE{$key}}, $msgid, $cache_size)) {
+        stats_increment(\$MSGTHREADID_MOST_RECENT_CACHE_STATS);
+        $CACHE_DIRTY = 1;
     }
+
+    $last_preview_key = undef if defined $last_preview_key;
 
     # %MSGTHREADID_LAST_NICK and %MSGTHREADID_SERVER_COLOR are only read for
     # IDs still in the caches, don't let them grow with every ID ever seen.
@@ -1400,17 +1513,10 @@ sub cache_msgthreadid {
     }
 
     # Track last message's IDs per channel for permalink generation.
-    if (@msgids) {
-        $LAST_CHANNEL_MSGTHREAD{$key} = {
-            thread_id => $msgids[0],
-            post_id   => @msgpost_ids ? $msgpost_ids[0] : '',
-        }
-    }
+    my $last_ch = ($LAST_CHANNEL_MSGTHREAD{$key} //= {});
+    $last_ch->{thread_id} = $msgid;
+    $last_ch->{post_id}   = $msgpostid;
 }
-Irssi::signal_add('message irc action', 'cache_msgthreadid');
-Irssi::signal_add('message irc notice', 'cache_msgthreadid');
-Irssi::signal_add('message private', 'cache_msgthreadid');
-Irssi::signal_add('message public', 'cache_msgthreadid');
 
 sub cmd_matterircd_complete_msgthreadid_cache_clear {
     my ($data, $server, $wi) = @_;
@@ -1435,6 +1541,8 @@ sub cmd_matterircd_complete_msgthreadid_cache_clear {
         %MSGTHREADID_CACHE_SEARCH_RECENT_TIME = ();
         stats_increment(\$MSGTHREADID_CACHE_STATS);
         stats_increment(\$MSGTHREADID_MOST_RECENT_CACHE_STATS);
+        $CACHE_DIRTY = 1;
+        $last_preview_key = undef;
         _wi_print($wi, "matterircd_complete message/thread ID cache cleared");
         return;
     }
@@ -1449,6 +1557,8 @@ sub cmd_matterircd_complete_msgthreadid_cache_clear {
     delete $MSGTHREADID_CACHE_SEARCH_RECENT_TIME{$channel};
     stats_increment(\$MSGTHREADID_CACHE_STATS);
     stats_increment(\$MSGTHREADID_MOST_RECENT_CACHE_STATS);
+    $CACHE_DIRTY = 1;
+    $last_preview_key = undef;
     _wi_print($wi, "matterircd_complete message/thread ID cache cleared for ${channel}");
 }
 # Using _purge instead of _clear to avoid accidentally clearing on first tab-completion.
@@ -1461,54 +1571,59 @@ sub signal_message_own_msgthreadid {
     my($server, $msg, $target, @rest) = @_;
 
     return unless chatnet_enabled($server);
-    return unless Irssi::settings_get_int('matterircd_complete_message_thread_id_cache_size');
+    my $cache_size = $CFG_MSGTHREADID_CACHE_SIZE;
+    return unless $cache_size;
+
+    my $c0 = substr($msg, 0, 1);
+    return if $c0 ne '@' && $c0 ne '>';
 
     my ($msgthreadid, $quote_prefix, $quotepostid, $self_quote, $reaction) = ('', '', '', '', '');
     my $is_unthreaded_quote = 0;
 
-    if ($msg =~ s/^($QUOTE_PREFIX_RE)\@\@($THREAD_ID_ANY_RE|$HISTORY_ID_RE)\s+//) {
+    if ($c0 eq '>' && $msg =~ s/^($QUOTE_PREFIX_RE)\@\@($THREAD_ID_ANY_RE|$HISTORY_ID_RE)\s+//) {
         # Form 1: unthreaded quote (>@@<POST_ID> <msg> / ><N><l|w|c>@@<POST_ID> <msg>)
         $quote_prefix = $1;
         $msgthreadid = $2;
         $is_unthreaded_quote = 1;
-    } elsif ($msg =~ s/^\@\@($THREAD_ID_ANY_RE|$HISTORY_ID_RE)\s+($QUOTE_PREFIX_RE)\@\@($THREAD_ID_ANY_RE|$HISTORY_ID_RE)\s+//) {
+    } elsif ($c0 eq '@' && $msg =~ s/^\@\@($THREAD_ID_ANY_RE|$HISTORY_ID_RE)\s+($QUOTE_PREFIX_RE)\@\@($THREAD_ID_ANY_RE|$HISTORY_ID_RE)\s+//) {
         # Form 3: explicit-thread / cross-post quote (@@<THREAD_ID> >[<mod>]@@<POST_ID> <msg>)
         $msgthreadid = $1;
         $quote_prefix = $2;
         $quotepostid = $3;
-    } elsif ($msg =~ s/^\@\@($THREAD_ID_ANY_RE|$HISTORY_ID_RE)\s+($QUOTE_PREFIX_RE)\@\s+//) {
+    } elsif ($c0 eq '@' && $msg =~ s/^\@\@($THREAD_ID_ANY_RE|$HISTORY_ID_RE)\s+($QUOTE_PREFIX_RE)\@\s+//) {
         # Form 2: self-quote reply (@@<POST_ID> >[<mod>]@ <msg>)
         $msgthreadid = $1;
         $self_quote = $2;
-    } elsif ($msg =~ /^\@\@($THREAD_ID_ANY_RE|$HISTORY_ID_RE)\s+([+-]:\S+:)?/) {
+    } elsif ($c0 eq '@' && $msg =~ /^\@\@($THREAD_ID_ANY_RE|$HISTORY_ID_RE)\s+([+-]:\S+:)?/) {
         # Regular thread reply or reaction (manual blockquotes like @@<ID> > text stay untouched)
         $msgthreadid = $1;
-        $reaction = $2 ? $2 : '';
-        $msg =~ s/^\@\@(?:$THREAD_ID_ANY_RE|$HISTORY_ID_RE)\s+//;
+        $reaction = defined($2) ? $2 : '';
+        substr($msg, 0, defined($2) ? $-[2] : $+[0], '');
     } else {
         return;
     }
 
-    my $cache_size = Irssi::settings_get_int('matterircd_complete_message_thread_id_cache_size');
-
     my $thread_color_id = $msgthreadid;
-    if ($msgthreadid !~ /^$HISTORY_ID_RE$/) {
+    if ($msgthreadid !~ /^$HISTORY_ID_RE\z/) {
         my ($matched_id, $match_count) = msgthreadid_find($target, $msgthreadid);
         $thread_color_id = $matched_id if $matched_id && $match_count == 1;
     }
     my $post_color_id = $quotepostid;
-    if ($quotepostid ne '' && $quotepostid !~ /^$HISTORY_ID_RE$/) {
+    if ($quotepostid ne '' && $quotepostid !~ /^$HISTORY_ID_RE\z/) {
         my ($matched_qid, $qmatch_count) = msgthreadid_find($target, $quotepostid);
         $post_color_id = $matched_qid if $matched_qid && $qmatch_count == 1;
     }
 
-    if ($thread_color_id !~ /^$HISTORY_ID_RE$/) {
+    if ($thread_color_id !~ /^$HISTORY_ID_RE\z/) {
         # Skip root-thread cache update for reactions and unthreaded >@@ quotes,
         # since neither replies in-thread and the ID may be a child post ID.
         my $found_in_recent = 0;
-        if ($reaction ne '' || $is_unthreaded_quote) {
-            if (grep { $_ eq $thread_color_id } @{$MSGTHREADID_CACHE{$target}}) {
-                $found_in_recent = 1;
+        if (($reaction ne '' || $is_unthreaded_quote) && exists $MSGTHREADID_CACHE{$target}) {
+            for my $id (@{$MSGTHREADID_CACHE{$target}}) {
+                if ($id eq $thread_color_id) {
+                    $found_in_recent = 1;
+                    last;
+                }
             }
         }
 
@@ -1521,6 +1636,7 @@ sub signal_message_own_msgthreadid {
                 if (cache_store(\@{$MSGTHREADID_CACHE{$target}}, $thread_color_id, $cache_size)) {
                     $MSGTHREADID_CACHE_INDEX = 0;
                     stats_increment(\$MSGTHREADID_CACHE_STATS);
+                    $CACHE_DIRTY = 1;
                 }
             }
 
@@ -1528,42 +1644,52 @@ sub signal_message_own_msgthreadid {
             if (cache_store(\@{$MSGTHREADID_MOST_RECENT_CACHE{$target}}, $thread_color_id, $cache_size)) {
                 $MSGTHREADID_CACHE_INDEX = 0;
                 stats_increment(\$MSGTHREADID_MOST_RECENT_CACHE_STATS);
+                $CACHE_DIRTY = 1;
             }
         }
     }
 
     # For cross-post quotes, refresh the quoted post ID in the most-recent cache only
-    if ($post_color_id ne '' && $post_color_id !~ /^$HISTORY_ID_RE$/ && $post_color_id ne $thread_color_id) {
-        if (!grep { $_ eq $post_color_id } @{$MSGTHREADID_CACHE{$target}}) {
+    if ($post_color_id ne '' && $post_color_id !~ /^$HISTORY_ID_RE\z/ && $post_color_id ne $thread_color_id) {
+        my $in_root = 0;
+        if (exists $MSGTHREADID_CACHE{$target}) {
+            for my $id (@{$MSGTHREADID_CACHE{$target}}) {
+                if ($id eq $post_color_id) {
+                    $in_root = 1;
+                    last;
+                }
+            }
+        }
+        if (!$in_root) {
             if (cache_store(\@{$MSGTHREADID_MOST_RECENT_CACHE{$target}}, $post_color_id, $cache_size)) {
                 $MSGTHREADID_CACHE_INDEX = 0;
                 stats_increment(\$MSGTHREADID_MOST_RECENT_CACHE_STATS);
+                $CACHE_DIRTY = 1;
             }
         }
     }
 
-    my $internal_colors = Irssi::settings_get_bool('matterircd_complete_thread_id_colors');
     my $thread_color = resolve_thread_color($thread_color_id, $target);
     my $post_color = ($post_color_id ne '') ? resolve_thread_color($post_color_id, $target) : '';
     $post_color = '' if $post_color eq $thread_color;
-    my $reset_code = $internal_colors ? "\x0f" : "\x03";
+    my $reset_code = $CFG_THREAD_ID_COLORS ? "\x0f" : "\x03";
     my $color_end = ($thread_color ne '') ? $reset_code : '';
 
-    my $len = Irssi::settings_get_int('matterircd_complete_shorten_message_thread_id');
+    my $len = $CFG_SHORTEN_LEN;
     # Shorten to length configured. We use unicode ellipsis (...)
     # here to both allow word selection to just select parts of
     # the message/thread ID when copying & pasting and save on
     # screen real estate.
-    my $short_id = ($msgthreadid =~ /^$HISTORY_ID_RE$/ || $msgthreadid =~ /^[0-9a-f]{3}$/)
+    my $short_id = ($msgthreadid =~ /^$HISTORY_ID_RE\z/ || $msgthreadid =~ /^[0-9a-f]{3}\z/)
         ? $msgthreadid : shorten_thread_id($msgthreadid, $len);
 
     my $badge;
     if ($is_unthreaded_quote) {
         $badge = "${thread_color}[${quote_prefix}${short_id}]${color_end}";
     } else {
-        my $reply_prefix = Irssi::settings_get_str('matterircd_complete_override_reply_prefix');
+        my $reply_prefix = $CFG_OVERRIDE_REPLY_PREFIX;
         if ($quotepostid ne '') {
-            my $short_quote = ($quotepostid =~ /^$HISTORY_ID_RE$/ || $quotepostid =~ /^[0-9a-f]{3}$/)
+            my $short_quote = ($quotepostid =~ /^$HISTORY_ID_RE\z/ || $quotepostid =~ /^[0-9a-f]{3}\z/)
                 ? $quotepostid : shorten_thread_id($quotepostid, $len);
             if ($post_color ne '') {
                 my $restore_color = ($thread_color ne '') ? $thread_color : $reset_code;
@@ -1578,7 +1704,7 @@ sub signal_message_own_msgthreadid {
         }
     }
 
-    if (Irssi::settings_get_bool('matterircd_complete_reply_msg_thread_id_at_start')) {
+    if ($CFG_REPLY_AT_START) {
         $msg = "${badge} ${msg}";
     } else {
         $msg = "${msg} ${badge}";
@@ -1596,24 +1722,27 @@ sub msgthreadid_find {
     my ($target, $id) = @_;
 
     return unless defined $id;
-    $id =~ s/…$//;
+    $id =~ s/…\z//;
     return unless length($id);
 
     my $want_all = wantarray;
     my $bare_id = (substr($id, 0, 1) eq '$') ? substr($id, 1) : $id;
     return unless length($bare_id);
-    my @matches = ();
-    my %seen = ();
+    my @matches;
+    my %seen;
 
     # Search most recent cache first (replies to posts, reactions, etc.)
     if (exists $MSGTHREADID_MOST_RECENT_CACHE{$target}) {
         for my $cached_id (@{$MSGTHREADID_MOST_RECENT_CACHE{$target}}) {
             my $matched = (substr($cached_id, 0, 1) eq '$')
-                ? (index($cached_id, $bare_id, 1) == 1)
-                : (index($cached_id, $bare_id) == 0);
+                ? (rindex($cached_id, $bare_id, 1) == 1)
+                : (rindex($cached_id, $bare_id, 0) == 0);
             if ($matched) {
                 return $cached_id unless $want_all;
-                push(@matches, $cached_id) unless $seen{$cached_id}++;
+                if (!$seen{$cached_id}++) {
+                    push(@matches, $cached_id);
+                    return ($matches[0], scalar @matches) if @matches >= 2;
+                }
             }
         }
     }
@@ -1622,11 +1751,14 @@ sub msgthreadid_find {
     if (exists $MSGTHREADID_CACHE{$target}) {
         for my $cached_id (@{$MSGTHREADID_CACHE{$target}}) {
             my $matched = (substr($cached_id, 0, 1) eq '$')
-                ? (index($cached_id, $bare_id, 1) == 1)
-                : (index($cached_id, $bare_id) == 0);
+                ? (rindex($cached_id, $bare_id, 1) == 1)
+                : (rindex($cached_id, $bare_id, 0) == 0);
             if ($matched) {
                 return $cached_id unless $want_all;
-                push(@matches, $cached_id) unless $seen{$cached_id}++;
+                if (!$seen{$cached_id}++) {
+                    push(@matches, $cached_id);
+                    return ($matches[0], scalar @matches) if @matches >= 2;
+                }
             }
         }
     }
@@ -1679,28 +1811,32 @@ sub queue_thread_preview {
     $preview_tag = Irssi::timeout_add_once(10, \&update_thread_preview, undef);
 }
 
+sub signal_gui_key_pressed_preview {
+    my ($key) = @_;
+
+    # Avoid scheduling a 10ms timer on every keystroke during normal typing.
+    if ($current_thread_preview eq '' && $current_thread_preview_full eq ''
+        && $key >= 32 && $key <= 126 && $key != 64 && $key != 62) {
+        my $c0 = substr(Irssi::parse_special('$L'), 0, 1);
+        return if $c0 ne '@' && $c0 ne '>';
+    }
+
+    queue_thread_preview();
+}
+
 sub thread_color_format {
     my ($str, $channel) = @_;
 
-    if (!Irssi::settings_get_bool('matterircd_complete_thread_id_colors')) {
+    if (!$CFG_THREAD_ID_COLORS) {
         my $srv_color = get_server_thread_color($str, $channel);
         return defined($srv_color) ? (mirc_color_to_format($srv_color) || '%n') : '%n';
     }
 
-    my $thread_color = Irssi::settings_get_int('matterircd_complete_thread_id_color');
-    if ($thread_color != -1) {
-        return mirc_color_to_format($thread_color) || '%n';
+    if ($CFG_THREAD_ID_COLOR != -1) {
+        return $CFG_FIXED_COLOR_FMT;
     }
 
-    my ($color, $prepend) = get_thread_format($str);
-    my $fmt = "%X${color}";
-
-    # Add style modifiers if set in get_thread_format
-    $fmt = "%_${fmt}" if index($prepend, "\x02") != -1;
-    $fmt = "%I${fmt}" if index($prepend, "\x1d") != -1;
-    $fmt = "%U${fmt}" if index($prepend, "\x1f") != -1;
-
-    return $fmt;
+    return $THREAD_COLOR_FMT[_thread_color_slot($str)];
 }
 
 Irssi::settings_add_bool('matterircd_complete', 'matterircd_complete_live_thread_preview_hide_nick', 0);
@@ -1716,6 +1852,7 @@ sub update_thread_preview {
 
     my $window = Irssi::active_win();
     unless ($window && $window->{active} && chatnet_enabled($window->{active_server})) {
+        $last_preview_key = undef;
         if ($current_thread_preview ne '' || $current_thread_preview_full ne '') {
             $current_thread_preview = '';
             $current_thread_preview_full = '';
@@ -1732,12 +1869,26 @@ sub update_thread_preview {
         my $quote = $1;
         my $id = $2;
         my $target = $window->{active}->{name};
-        my ($full_id, $match_count) = msgthreadid_find($target, $id);
 
-        my $reply_prefix = $quote ne '' ? $quote : Irssi::settings_get_str('matterircd_complete_override_reply_prefix');
-        my $len = Irssi::settings_get_int('matterircd_complete_message_thread_id_min')
-            || Irssi::settings_get_int('matterircd_complete_shorten_message_thread_id');
-        my $hide_nick = Irssi::settings_get_bool('matterircd_complete_live_thread_preview_hide_nick');
+        my ($qprefix, $qid, $self_quote) = ('', '', '');
+        if ($quote eq '') {
+            my $after = substr($input, $+[0]);
+            if ($after =~ /^\s+($QUOTE_PREFIX_RE)\@\@($THREAD_ID_PARTIAL_RE)/) {
+                ($qprefix, $qid) = ($1, $2);
+            } elsif ($after =~ /^\s+($QUOTE_PREFIX_RE)\@(?:\s|$)/) {
+                $self_quote = $1;
+            }
+        }
+
+        my $cache_key = "$target\0$quote\0$id\0$qprefix\0$qid\0$self_quote";
+        return if defined($last_preview_key) && $cache_key eq $last_preview_key;
+        $last_preview_key = $cache_key;
+
+        my $full_id = msgthreadid_find($target, $id);
+
+        my $reply_prefix = $quote ne '' ? $quote : $CFG_OVERRIDE_REPLY_PREFIX;
+        my $len = $CFG_THREAD_ID_MIN || $CFG_SHORTEN_LEN;
+        my $hide_nick = $CFG_LIVE_PREVIEW_HIDE_NICK;
 
         my ($thread_color_fmt, $part_compact, $part_full);
         if ($full_id) {
@@ -1762,9 +1913,8 @@ sub update_thread_preview {
         }
 
         # Show cross-post quote (>[<mod>]@@<id>) or self-quote (>[<mod>]@) suffix
-        if ($quote eq '' && $input =~ /^\@\@$THREAD_ID_PARTIAL_RE\s+($QUOTE_PREFIX_RE)\@\@($THREAD_ID_PARTIAL_RE)/) {
-            my ($qprefix, $qid) = ($1, $2);
-            my ($full_qid) = msgthreadid_find($target, $qid);
+        if ($qid ne '') {
+            my $full_qid = msgthreadid_find($target, $qid);
             if ($full_qid) {
                 my $q_color_fmt = thread_color_format($full_qid, $target);
                 my $q_display_id = shorten_thread_id($full_qid, $len);
@@ -1781,14 +1931,15 @@ sub update_thread_preview {
                 $part_compact .= " %R${qprefix}${safe_qid}?";
                 $part_full    .= " %R${qprefix}${safe_qid}?";
             }
-        } elsif ($quote eq '' && $input =~ /^\@\@$THREAD_ID_PARTIAL_RE\s+($QUOTE_PREFIX_RE)\@(?:\s|$)/) {
-            my $self_quote = $1;
+        } elsif ($self_quote ne '') {
             $part_compact .= " ${self_quote}\@";
             $part_full    .= " ${thread_color_fmt}${self_quote}\@";
         }
 
         $new_preview      = "%K[${part_compact}%n%K] ";
         $new_preview_full = "%K[${part_full}%n%K]";
+    } else {
+        $last_preview_key = undef;
     }
 
     if ($new_preview ne $current_thread_preview || $new_preview_full ne $current_thread_preview_full) {
@@ -1799,9 +1950,7 @@ sub update_thread_preview {
     }
 }
 
-Irssi::signal_add('gui key pressed', \&queue_thread_preview);
-Irssi::signal_add('window changed', \&queue_thread_preview);
-Irssi::signal_add('window item changed', \&queue_thread_preview);
+Irssi::signal_add('gui key pressed', \&signal_gui_key_pressed_preview);
 
 sub signal_send_text {
     my ($line, $server, $wi) = @_;
@@ -1809,11 +1958,12 @@ sub signal_send_text {
     return unless chatnet_enabled($server);
     return unless $server && $wi;
     return unless $wi->{type} eq 'CHANNEL' || $wi->{type} eq 'QUERY';
-    return unless Irssi::settings_get_int('matterircd_complete_message_thread_id_cache_size');
+    return unless $CFG_MSGTHREADID_CACHE_SIZE;
 
     my $modified = 0;
+    my $c0 = substr($line, 0, 1);
 
-    if ($line =~ /^((?:$QUOTE_PREFIX_RE)?)\@\@($THREAD_ID_PARTIAL_RE|$HISTORY_ID_RE)(\s.*)?$/) {
+    if (($c0 eq '@' || $c0 eq '>') && $line =~ /^((?:$QUOTE_PREFIX_RE)?)\@\@($THREAD_ID_PARTIAL_RE|$HISTORY_ID_RE)(\s.*)?$/) {
         my $quote = $1;
         my $id = $2;
         my $rest = $3 // '';
@@ -1827,6 +1977,7 @@ sub signal_send_text {
             return;
         }
 
+        $last_preview_key = undef;
         if ($current_thread_preview ne '' || $current_thread_preview_full ne '') {
             $current_thread_preview = '';
             $current_thread_preview_full = '';
@@ -1834,8 +1985,8 @@ sub signal_send_text {
             Irssi::statusbar_items_redraw('matterircd_thread_full');
         }
 
-        if ($id !~ /^$HISTORY_ID_RE$/) {
-            if ($id =~ s/…$//) {
+        if ($id !~ /^$HISTORY_ID_RE\z/) {
+            if ($id =~ s/…\z//) {
                 $modified = 1;
             }
             my $full_id = msgthreadid_find($target, $id);
@@ -1848,7 +1999,7 @@ sub signal_send_text {
         # Expand cross-post quote ID in @@<THREAD_ID> >[<N><l|w|c>]@@<POST_ID> <msg>
         if ($quote eq '' && $rest =~ /^(\s+$QUOTE_PREFIX_RE\@\@)($THREAD_ID_PARTIAL_RE)(\s.*)$/) {
             my ($qprefix, $qid, $qrest) = ($1, $2, $3);
-            my $qmod = ($qid =~ s/…$//) ? 1 : 0;
+            my $qmod = ($qid =~ s/…\z//) ? 1 : 0;
             my $full_qid = msgthreadid_find($target, $qid);
             if ($full_qid && $full_qid ne $qid && !is_server_short_id($target, $full_qid)) {
                 $qid = $full_qid;
@@ -1865,6 +2016,7 @@ sub signal_send_text {
             Irssi::signal_continue($line, $server, $wi);
         }
     } elsif ($current_thread_preview ne '' || $current_thread_preview_full ne '') {
+        $last_preview_key = undef;
         $current_thread_preview = '';
         $current_thread_preview_full = '';
         Irssi::statusbar_items_redraw('matterircd_thread');
@@ -1894,7 +2046,7 @@ sub cmd_matterircd_complete_nick_cache_dump {
 
     my $channel = $data ? $data : $wi->{name};
     # Remove leading and trailing whitespace.
-    $channel =~ tr/ 	//d;
+    $channel =~ tr/ \t//d;
 
     _wi_print($wi, "${channel}: Nicknames cache");
 
@@ -1922,6 +2074,8 @@ sub signal_complete_word_nicks {
     }
     my $compl_char = Irssi::settings_get_str('completion_char');
     my $own_nick = $window->{active}->{ownnick}->{nick};
+    my $lc_word = lc($word);
+    my $wlen = length($word);
 
     # We need to store the results in a temporary array so we can
     # sort.
@@ -1937,7 +2091,7 @@ sub signal_complete_word_nicks {
             next;
         }
         # Only those matching partial word.
-        elsif ($nick =~ /^\Q$word\E/i) {
+        elsif ($wlen == 0 || lc(substr($nick, 0, $wlen)) eq $lc_word) {
             push(@tmp, $nick);
         }
     }
@@ -1976,66 +2130,42 @@ sub signal_complete_word_nicks {
             $nick_compl = "${prefix}${nick}";
         }
         # Skip over if nick is already first in completion list.
-        if ((scalar(@{$complist}) > 0) and ($nick_compl eq @{$complist}[0])) {
+        if ((scalar(@{$complist}) > 0) and ($nick_compl eq $complist->[0])) {
             next;
         }
         # Only add to completion list if user/nick is online and in channel.
         elsif ($in_channel{$nick}) {
-            # Only add completion character on line start.
-            if (not $linestart) {
-                unshift(@$complist, "${prefix}${nick}${compl_char}");
-            } else {
-                unshift(@$complist, "${prefix}${nick}");
-            }
+            unshift(@$complist, $nick_compl);
         }
     }
 }
 Irssi::signal_add('complete word', 'signal_complete_word_nicks');
 
 my $NICKNAMES_CACHE_STATS = 0;
-sub cache_ircnick {
-    my($server, $msg, $nick, $address, $target) = @_;
-
-    return unless chatnet_enabled($server);
-    return unless Irssi::settings_get_int('matterircd_complete_nick_cache_size');
-
-    my $cache_size = Irssi::settings_get_int('matterircd_complete_nick_cache_size');
-    # Ignore nicks configured to be ignored such as bots.
-    if (!nick_ignored($nick)) {
-        if (cache_store(\@{$NICKNAMES_CACHE{$target}}, $nick, $cache_size)) {
-            stats_increment(\$NICKNAMES_CACHE_STATS);
-        }
-    }
-}
-Irssi::signal_add('message irc action', 'cache_ircnick');
-Irssi::signal_add('message irc notice', 'cache_ircnick');
-Irssi::signal_add('message public', 'cache_ircnick');
 
 sub signal_message_own_public_nicks {
     my($server, $msg, $target) = @_;
 
     return unless chatnet_enabled($server);
-    return unless Irssi::settings_get_int('matterircd_complete_nick_cache_size');
+    my $cache_size = $CFG_NICK_CACHE_SIZE;
+    return unless $cache_size;
 
+    return unless substr($msg, 0, 1) eq '@' && substr($msg, 0, 2) ne '@@';
     if ($msg !~ /^@([^@ \t,\)]+)/) {
         return;
     }
     my $mention = $1;
-    $mention =~ s/:+$//;
+    $mention =~ s/:+\z//;
 
-    my $cache_size = Irssi::settings_get_int('matterircd_complete_nick_cache_size');
     # We want to make sure that the nick or user is still online and
     # in the channel.
     my $wi = $server->window_item_find($target);
-    if (not defined $wi) {
-        return;
-    }
-    foreach my $cur ($wi->nicks()) {
-        if ($mention eq $cur->{nick}) {
-            if (cache_store(\@{$NICKNAMES_CACHE{$target}}, $cur->{nick}, $cache_size, 1)) {
-                stats_increment(\$NICKNAMES_CACHE_STATS);
-            }
-            last;
+    return unless defined $wi;
+
+    my $cur = $wi->nick_find($mention);
+    if ($cur && $cur->{nick} eq $mention) {
+        if (cache_store(\@{$NICKNAMES_CACHE{$target}}, $cur->{nick}, $cache_size)) {
+            stats_increment(\$NICKNAMES_CACHE_STATS);
         }
     }
 }
@@ -2050,43 +2180,53 @@ sub cmd_nicknames_search {
     return unless chatnet_enabled($server);
     return unless ref $wi and $wi->{type} eq 'CHANNEL';
 
-    my $own_nick = $wi->{ownnick}->{nick};
+    # Use a frozen snapshot while cycling with Ctrl+F instead of rebuilding and
+    # sorting the full channel nicklist on every keypress.
+    if (!$NICKNAMES_CACHE_SEARCH_ENABLED) {
+        my $own_nick = $wi->{ownnick}->{nick};
 
-    @NICKNAMES_CACHE_SEARCH = ();
-    foreach my $cur ($wi->nicks()) {
-        my $nick = $cur->{nick};
-        # Ignore our own nick.
-        if ($nick eq $own_nick) {
-            next;
+        @NICKNAMES_CACHE_SEARCH = ();
+        my %in_channel;
+        foreach my $cur ($wi->nicks()) {
+            my $nick = $cur->{nick};
+            # Ignore our own nick.
+            next if $nick eq $own_nick;
+            # Ignore nicks configured to be ignored such as bots.
+            next if nick_ignored($nick);
+            push(@NICKNAMES_CACHE_SEARCH, $nick);
+            $in_channel{$nick} = 1;
         }
-        # Ignore nicks configured to be ignored such as bots.
-        elsif (nick_ignored($nick)) {
-            next;
-        }
-        push(@NICKNAMES_CACHE_SEARCH, $nick);
-    }
-    @NICKNAMES_CACHE_SEARCH = sort @NICKNAMES_CACHE_SEARCH;
+        @NICKNAMES_CACHE_SEARCH = sort @NICKNAMES_CACHE_SEARCH;
 
-    if (exists($NICKNAMES_CACHE{$wi->{name}})) {
-        # We use the populated cache so frequent and active users in
-        # channel come before those idling there. e.g. In a channel
-        # where @barryp talks more often, it will come before
-        # @barry-m.  We also want to make sure users are still in
-        # channel for those still in the cache.
-        foreach my $nick (reverse @{$NICKNAMES_CACHE{$wi->{name}}}) {
-            # Skip over if nick is already first in completion list.
-            if ((scalar(@NICKNAMES_CACHE_SEARCH) > 0) and ($nick eq $NICKNAMES_CACHE_SEARCH[0])) {
-                next;
+        if (exists($NICKNAMES_CACHE{$wi->{name}})) {
+            # We use the populated cache so frequent and active users in
+            # channel come before those idling there. e.g. In a channel
+            # where @barryp talks more often, it will come before
+            # @barry-m.  We also want to make sure users are still in
+            # channel for those still in the cache.
+            foreach my $nick (reverse @{$NICKNAMES_CACHE{$wi->{name}}}) {
+                # Skip over if nick is already first in completion list.
+                if (@NICKNAMES_CACHE_SEARCH && $nick eq $NICKNAMES_CACHE_SEARCH[0]) {
+                    next;
+                }
+                # Only add to completion list if user/nick is online and
+                # in channel.
+                elsif ($in_channel{$nick}) {
+                    unshift(@NICKNAMES_CACHE_SEARCH, $nick);
+                }
             }
-            # Only add to completion list if user/nick is online and
-            # in channel.
-            elsif (grep { $_ eq $nick } @NICKNAMES_CACHE_SEARCH) {
-                unshift(@NICKNAMES_CACHE_SEARCH, $nick);
-            }
         }
+
+        return unless @NICKNAMES_CACHE_SEARCH;
+        $NICKNAMES_CACHE_SEARCH_ENABLED = 1;
+        $NICKNAMES_CACHE_INDEX = 0;
     }
 
-    $NICKNAMES_CACHE_SEARCH_ENABLED = 1;
+    return unless @NICKNAMES_CACHE_SEARCH;
+    if ($NICKNAMES_CACHE_INDEX > $#NICKNAMES_CACHE_SEARCH) {
+        $NICKNAMES_CACHE_INDEX = 0;
+    }
+
     my $nickname = $NICKNAMES_CACHE_SEARCH[$NICKNAMES_CACHE_INDEX];
     $NICKNAMES_CACHE_INDEX += 1;
     if ($NICKNAMES_CACHE_INDEX > $#NICKNAMES_CACHE_SEARCH) {
@@ -2181,6 +2321,7 @@ Irssi::signal_add_last('gui key pressed', 'signal_gui_key_pressed_nicks');
 Irssi::settings_add_int('matterircd_complete', 'matterircd_complete_replied_cache_size', 32);
 
 my %REPLIED_CACHE;
+my %REPLIED_SET;
 sub cmd_matterircd_complete_replied_cache_dump {
     my ($data, $server, $wi) = @_;
 
@@ -2222,7 +2363,9 @@ sub cmd_matterircd_complete_replied_cache_clear {
 
     if (scalar(@args) == 0 || $args[0] eq '*') {
         %REPLIED_CACHE = ();
+        %REPLIED_SET = ();
         stats_increment(\$REPLIED_CACHE_STATS);
+        $CACHE_DIRTY = 1;
         _wi_print($wi, "matterircd_complete replied cache cleared");
         return;
     }
@@ -2254,8 +2397,8 @@ sub cmd_matterircd_complete_replied_cache_clear {
             my $has_dollar = (substr($id, 0, 1) eq '$') ? 1 : 0;
             my @matches = grep {
                 my $m = $has_dollar
-                    ? (index($_, $id) == 0)
-                    : (substr($_, 0, 1) eq '$' ? index($_, $id, 1) == 1 : index($_, $id) == 0);
+                    ? (rindex($_, $id, 0) == 0)
+                    : (substr($_, 0, 1) eq '$' ? rindex($_, $id, 1) == 1 : rindex($_, $id, 0) == 0);
                 $m && !$seen{$_}++;
             } @{$REPLIED_CACHE{$channel}};
 
@@ -2278,12 +2421,16 @@ sub cmd_matterircd_complete_replied_cache_clear {
                 }
             }
             if ($removed) {
+                delete $REPLIED_SET{$channel}{$target_msgid} if exists $REPLIED_SET{$channel};
+                $CACHE_DIRTY = 1;
                 _wi_print($wi, "matterircd_complete replied cache removed ${target_msgid} from ${channel} cache");
             }
         }
     } else {
         @{$REPLIED_CACHE{$channel}} = ();
+        delete $REPLIED_SET{$channel};
         stats_increment(\$REPLIED_CACHE_STATS);
+        $CACHE_DIRTY = 1;
         _wi_print($wi, "matterircd_complete replied cache cleared for channel ${channel}");
     }
 }
@@ -2291,6 +2438,38 @@ sub cmd_matterircd_complete_replied_cache_clear {
 Irssi::command_bind('matterircd_complete_replied_cache_purge', 'cmd_matterircd_complete_replied_cache_clear');
 # Intentionally to allow first tab-completion to be this.
 Irssi::command_bind('matterircd_complete_cache_clear_replied', 'cmd_matterircd_complete_replied_cache_clear');
+
+sub replied_cache_store {
+    my ($target, $msgid, $cache_size) = @_;
+    return 0 unless defined $msgid && $msgid ne '';
+
+    my $arr = ($REPLIED_CACHE{$target} //= []);
+    if (@$arr && $arr->[0] eq $msgid) {
+        return 0;
+    }
+
+    unshift(@$arr, $msgid);
+    my $set = ($REPLIED_SET{$target} //= {});
+    if (exists $set->{$msgid}) {
+        for my $i (1 .. $#$arr) {
+            if ($arr->[$i] eq $msgid) {
+                splice(@$arr, $i, 1);
+                last;
+            }
+        }
+    } else {
+        $set->{$msgid} = 1;
+    }
+
+    if ($cache_size > 0 && @$arr > $cache_size) {
+        my @evicted = splice(@$arr, $cache_size);
+        delete $set->{$_} for @evicted;
+    }
+
+    stats_increment(\$REPLIED_CACHE_STATS);
+    $CACHE_DIRTY = 1;
+    return 1;
+}
 
 my $REPLIED_CACHE_CLEARED = 0;
 Irssi::settings_add_bool('matterircd_complete', 'matterircd_complete_clear_replied_cache_on_away', 0);
@@ -2307,6 +2486,8 @@ sub signal_away_mode_changed {
 
     if (Irssi::settings_get_bool('matterircd_complete_clear_replied_cache_on_away') && $server->{usermode_away} && (! $REPLIED_CACHE_CLEARED)) {
         %REPLIED_CACHE = ();
+        %REPLIED_SET = ();
+        $CACHE_DIRTY = 1;
         $REPLIED_CACHE_CLEARED = 1;
         Irssi::print("matterircd_complete replied cache cleared");
     }
@@ -2317,86 +2498,96 @@ sub signal_message_own_public_replied {
     my($server, $msg, $target) = @_;
 
     return unless chatnet_enabled($server);
-    return unless Irssi::settings_get_bool('matterircd_complete_add_nick_replied');
-    return unless Irssi::settings_get_int('matterircd_complete_replied_cache_size');
+    return unless $CFG_ADD_NICK_REPLIED && $CFG_REPLIED_CACHE_SIZE;
+    return unless substr($msg, 0, 2) eq '@@';
 
     if ($msg !~ /^@@($THREAD_ID_ANY_RE)/) {
         return;
     }
     my $msgid = $1;
-    $msgid =~ s/…$//;
+    $msgid =~ s/…\z//;
 
-    my $cache_size = Irssi::settings_get_int('matterircd_complete_replied_cache_size');
-    if (cache_store(\@{$REPLIED_CACHE{$target}}, $msgid, $cache_size)) {
-        stats_increment(\$REPLIED_CACHE_STATS);
-    }
+    replied_cache_store($target, $msgid, $CFG_REPLIED_CACHE_SIZE);
 }
 Irssi::signal_add('message own_public', 'signal_message_own_public_replied');
 
 Irssi::settings_add_bool('matterircd_complete', 'matterircd_complete_add_nick_replied', 1);
 
-sub signal_message_public {
-    my($server, $msg, $nick, $address, $target) = @_;
+# Track active typing states: $typing_states{server_tag}{channel_name}{nick} = timeout_tag
+our %typing_states;
+our %typing_threads;
+# Track last time a typing ping was sent per target to avoid flooding
+our %last_typing_sent;
+
+sub _handle_incoming_message {
+    my ($server, $msg, $nick, $address, $target, $is_public_or_act, $check_topic) = @_;
 
     return unless chatnet_enabled($server);
 
-    clear_typing($server->{tag}, lc($target), $nick);
+    my $server_tag = $server->{tag};
+    if (%typing_states && exists $typing_states{$server_tag}) {
+        my $typing_target = $is_public_or_act ? lc($target) : lc($nick);
+        clear_typing($server_tag, $typing_target, $nick);
+    }
+
+    if ($is_public_or_act && $CFG_NICK_CACHE_SIZE && !nick_ignored($nick)) {
+        if (cache_store(\@{$NICKNAMES_CACHE{$target}}, $nick, $CFG_NICK_CACHE_SIZE)) {
+            stats_increment(\$NICKNAMES_CACHE_STATS);
+        }
+    }
+
+    if ($check_topic && defined $msg && defined $target && substr($target, 0, 1) ne '#') {
+        _check_action_topic_change($server, $msg, $nick, $target);
+    }
 
     return if index($msg, '[') == -1;
 
-    # For '/me' actions, it has trailing space so we need to use
-    # \s* here.
-    my $rp_re = reply_prefix_re();
-    my $msgthreadid;
-    if ($msg =~ /\[(?:$rp_re|[^\]\s\@,\x03]+)?\@\@($THREAD_ID_RE)[\],]/) {
-        $msgthreadid = $1;
-        $msgthreadid =~ s/…$//;
-    } elsif ($msg =~ /\[(?:$rp_re)?([0-9a-f]{3})[\],]/) {
-        $msgthreadid = $1;
-    } else {
-        return;
-    }
+    my ($msgid, $msgpostid, $srv_thread_color, $srv_post_color, $thread_is_short, $post_is_short, $is_legacy_arrow)
+        = _parse_msgthreadid($msg);
+    return unless defined $msgid;
 
     # If this message is a reply to a thread, also clear the dedicated @@thread window
-    my $tid = lc($msgthreadid);
-    clear_typing($server->{tag}, "\@\@${tid}", $nick);
-
-    return unless Irssi::settings_get_bool('matterircd_complete_add_nick_replied');
-    return unless Irssi::settings_get_int('matterircd_complete_replied_cache_size');
-
-    if ($nick eq $server->{nick}) {
-        my $cache_size = Irssi::settings_get_int('matterircd_complete_replied_cache_size');
-        if (cache_store(\@{$REPLIED_CACHE{$target}}, $msgthreadid, $cache_size)) {
-            stats_increment(\$REPLIED_CACHE_STATS);
-        }
-        return;
+    if ($is_public_or_act && !$is_legacy_arrow && %typing_states && exists $typing_states{$server_tag}) {
+        clear_typing($server_tag, "\@\@".lc($msgid), $nick);
     }
 
-    if ($REPLIED_CACHE{$target} && grep { $_ eq $msgthreadid } @{$REPLIED_CACHE{$target}}) {
-        # Add user's (or our own) nick for hilighting if not in
-        # message and message not from us.
-        if (($nick ne $server->{nick}) && ($msg !~ /\@\Q$server->{nick}\E/)) {
-            if ($msg =~ /\(re (\@\S+): /) {
-                $msg =~ s/\(re (\@\S+): /(re \@$server->{nick}, $1: /;
-            } else {
-                $msg =~ s/$/ (🔔 \@$server->{nick})/;
+    _store_msgthreadid_cache(
+        $server, $nick, $target, $msgid, $msgpostid,
+        $srv_thread_color, $srv_post_color, $thread_is_short, $post_is_short
+    );
+
+    if ($is_public_or_act && !$is_legacy_arrow && $CFG_ADD_NICK_REPLIED && $CFG_REPLIED_CACHE_SIZE) {
+        if ($nick eq $server->{nick}) {
+            replied_cache_store($target, $msgid, $CFG_REPLIED_CACHE_SIZE);
+        } elsif ($REPLIED_SET{$target} && exists $REPLIED_SET{$target}{$msgid}) {
+            # Add user's (or our own) nick for hilighting if not in
+            # message and message not from us.
+            my $own_nick = $server->{nick};
+            if ($msg !~ /\@\Q$own_nick\E/) {
+                if ($msg =~ /\(re (\@\S+): /) {
+                    $msg =~ s/\(re (\@\S+): /(re \@$own_nick, $1: /;
+                } else {
+                    $msg .= " (🔔 \@$own_nick)";
+                }
+                Irssi::signal_continue($server, $msg, $nick, $address, $target);
             }
-            Irssi::signal_continue($server, $msg, $nick, $address, $target);
         }
     }
 }
-Irssi::signal_add('message irc action', 'signal_message_public');
-Irssi::signal_add('message irc notice', 'signal_message_public');
-Irssi::signal_add('message public', 'signal_message_public');
 
-sub signal_message_private_typing_clear {
-    my ($server, $msg, $nick, $address) = @_;
-
-    return unless chatnet_enabled($server);
-
-    clear_typing($server->{tag}, lc($nick), $nick);
+sub signal_incoming_public {
+    _handle_incoming_message(@_[0..4], 1, 0);
 }
-Irssi::signal_add('message private', 'signal_message_private_typing_clear');
+sub signal_incoming_action_notice {
+    _handle_incoming_message(@_[0..4], 1, 1);
+}
+sub signal_incoming_private {
+    _handle_incoming_message(@_[0..4], 0, 1);
+}
+Irssi::signal_add('message irc action', 'signal_incoming_action_notice');
+Irssi::signal_add('message irc notice', 'signal_incoming_action_notice');
+Irssi::signal_add('message public',     'signal_incoming_public');
+Irssi::signal_add('message private',    'signal_incoming_private');
 
 #==============================================================================
 
@@ -2414,7 +2605,7 @@ my @REACTIONS_DEFAULT;
 sub default_reactions {
     if (!defined($REACTIONS_DEFAULT_RAW)) {
         $REACTIONS_DEFAULT_RAW = Irssi::settings_get_str('matterircd_complete_reactions');
-        @REACTIONS_DEFAULT = split(/\s+/, $REACTIONS_DEFAULT_RAW);
+        @REACTIONS_DEFAULT = split(' ', $REACTIONS_DEFAULT_RAW);
     }
     return @REACTIONS_DEFAULT;
 }
@@ -2452,7 +2643,9 @@ sub signal_message_own_reactions {
     my($server, $msg, $target) = @_;
 
     return unless chatnet_enabled($server);
-    return unless Irssi::settings_get_int('matterircd_complete_reactions_cache_size');
+    my $cache_size = $CFG_REACTIONS_CACHE_SIZE;
+    return unless $cache_size;
+    return unless substr($msg, 0, 2) eq '@@';
 
     if ($msg !~ /^@@($THREAD_ID_ANY_RE)\s*\+:(.*):\s*/) {
         return;
@@ -2460,12 +2653,12 @@ sub signal_message_own_reactions {
     my $reaction = $2;
 
     # https://github.com/github/gemoji/pull/280
-    $reaction =~ s/^rolling_on_the_floor_laughing$/rofl/;
-    $reaction =~ s/^lol$/laughing/;
+    $reaction =~ s/^rolling_on_the_floor_laughing\z/rofl/;
+    $reaction =~ s/^lol\z/laughing/;
 
-    my $cache_size = Irssi::settings_get_int('matterircd_complete_reactions_cache_size');
     if (cache_store(\@{$REACTIONS_CACHE{'#'}}, $reaction, $cache_size)) {
         stats_increment(\$REACTIONS_CACHE_STATS);
+        $CACHE_DIRTY = 1;
     }
 }
 Irssi::signal_add('message own_public', 'signal_message_own_reactions');
@@ -2475,7 +2668,7 @@ sub signal_complete_word_reaction {
     my ($complist, $window, $word, $linestart, $want_space) = @_;
 
     return unless chatnet_enabled($window->{active_server});
-    return unless Irssi::settings_get_int('matterircd_complete_message_thread_id_cache_size');
+    return unless $CFG_MSGTHREADID_CACHE_SIZE;
     return if (substr($word, 0, 1) eq '+' and substr($word, 0, 2) ne '+:');
     return unless $window->{active} and ($window->{active}->{type} eq 'CHANNEL' || $window->{active}->{type} eq 'QUERY');
 
@@ -2486,7 +2679,7 @@ sub signal_complete_word_reaction {
     my %seen;
     my @reactions_cache = grep { !$seen{$_}++ } (@{$REACTIONS_CACHE{'#'}}, default_reactions());
     foreach my $reaction (@reactions_cache) {
-        if ($reaction =~ /^\Q$word\E/) {
+        if (rindex($reaction, $word, 0) == 0) {
             push(@$complist, "+:${reaction}:");
         }
     }
@@ -2503,14 +2696,16 @@ Irssi::signal_add_last('complete word', 'signal_complete_word_reaction');
 
 Irssi::settings_add_bool('matterircd_complete', 'matterircd_complete_typing_window_activity', 1);
 
-# Track active typing states: $typing_states{server_tag}{channel_name}{nick} = timeout_tag
-our %typing_states;
-our %typing_threads;
-# Track last time a typing ping was sent per target to avoid flooding
-our %last_typing_sent;
-
 # Register the statusbar item
 Irssi::statusbar_item_register('matterircd_typing', '$0', 'sb_matterircd_typing');
+
+sub _is_active_window_target {
+    my ($server_tag, $lc_target) = @_;
+    my $win = Irssi::active_win();
+    return 0 unless $win && $win->{active_server} && $win->{active};
+    return ($win->{active_server}{tag} eq $server_tag
+        && lc($win->{active}{name}) eq $lc_target) ? 1 : 0;
+}
 
 # Renders the status bar item dynamically
 sub sb_matterircd_typing {
@@ -2531,10 +2726,10 @@ sub sb_matterircd_typing {
     my $target     = lc($window->{active}->{name});
 
     if ($typing_states{$server_tag} && exists $typing_states{$server_tag}{$target}) {
-        my $len = Irssi::settings_get_int('matterircd_complete_shorten_message_thread_id');
+        my $len = $CFG_SHORTEN_LEN;
         $len = 5 if !defined($len) || $len < 0;
 
-        my $reply_prefix = Irssi::settings_get_str('matterircd_complete_override_reply_prefix');
+        my $reply_prefix = $CFG_OVERRIDE_REPLY_PREFIX;
 
         my @typists;
         my @threads;
@@ -2570,10 +2765,10 @@ sub sb_matterircd_typing {
 our %typing_window_activity_promoted;
 
 sub _typing_window_activity_set {
-    my ($server_tag, $target) = @_;
-    return unless Irssi::settings_get_bool('matterircd_complete_typing_window_activity');
+    my ($server_tag, $target, $server) = @_;
+    return unless $CFG_TYPING_WINDOW_ACTIVITY;
 
-    my $server = Irssi::server_find_tag($server_tag);
+    $server //= Irssi::server_find_tag($server_tag);
     return unless $server;
 
     my $wi = $server->window_item_find($target);
@@ -2595,6 +2790,15 @@ sub _typing_window_activity_set {
 sub _typing_window_activity_clear {
     my ($server_tag, $target) = @_;
 
+    my $promoted = exists $typing_window_activity_promoted{$server_tag}
+        ? delete $typing_window_activity_promoted{$server_tag}{$target}
+        : undef;
+    delete $typing_window_activity_promoted{$server_tag}
+        if exists $typing_window_activity_promoted{$server_tag} && !keys %{$typing_window_activity_promoted{$server_tag}};
+
+    # Only reset activity if this script explicitly set it and no real message arrived
+    return unless $promoted;
+
     my $server = Irssi::server_find_tag($server_tag);
     my $win;
     if ($server) {
@@ -2604,26 +2808,28 @@ sub _typing_window_activity_clear {
         $win = Irssi::window_find_item($target);
     }
 
-    my $promoted = delete $typing_window_activity_promoted{$server_tag}{$target};
-    delete $typing_window_activity_promoted{$server_tag}
-        if exists $typing_window_activity_promoted{$server_tag} && !keys %{$typing_window_activity_promoted{$server_tag}};
-
     return unless $win;
 
-    # Only reset activity if this script explicitly set it and no real message arrived
-    if ($promoted) {
-        my $active_win = Irssi::active_win();
-        if (!$active_win || $win->{refnum} != $active_win->{refnum}) {
-            if ($win->{data_level} == 1) {
-                $win->activity(0);
-            }
+    my $active_win = Irssi::active_win();
+    if (!$active_win || $win->{refnum} != $active_win->{refnum}) {
+        if ($win->{data_level} == 1) {
+            $win->activity(0);
         }
     }
 }
 
+sub _typing_timeout {
+    my ($args) = @_;
+    my ($server_tag, $target, $nick) = @$args;
+    # This one-shot timeout has fired and is gone, don't timeout_remove() it.
+    delete $typing_states{$server_tag}{$target}{$nick}
+        if exists $typing_states{$server_tag} && exists $typing_states{$server_tag}{$target};
+    clear_typing($server_tag, $target, $nick, 1);
+}
+
 # Sets a user as actively typing
 sub set_typing {
-    my ($server_tag, $target, $nick, $thread_id) = @_;
+    my ($server_tag, $target, $nick, $thread_id, $server) = @_;
 
     # Clear existing timeout if they just sent another active ping
     if (exists $typing_states{$server_tag} &&
@@ -2634,48 +2840,60 @@ sub set_typing {
 
     if (defined $thread_id && $thread_id ne '') {
         $typing_threads{$server_tag}{$target}{$nick} = $thread_id;
-    } else {
+    } elsif (exists $typing_threads{$server_tag} && exists $typing_threads{$server_tag}{$target}) {
         delete $typing_threads{$server_tag}{$target}{$nick};
     }
 
-    # Set new timeout for 6 seconds (IRCv3 spec)
-    $typing_states{$server_tag}{$target}{$nick} = Irssi::timeout_add_once(6000, sub {
-        # This one-shot timeout has fired and is gone, don't timeout_remove() it.
-        delete $typing_states{$server_tag}{$target}{$nick};
-        clear_typing($server_tag, $target, $nick);
-    }, []);
+    # Set new timeout for 6 seconds (IRCv3 spec) using a static callback to avoid
+    # allocating a fresh closure CV on every typing ping.
+    $typing_states{$server_tag}{$target}{$nick} = Irssi::timeout_add_once(
+        6000, \&_typing_timeout, [$server_tag, $target, $nick]
+    );
 
-    _typing_window_activity_set($server_tag, $target);
+    _typing_window_activity_set($server_tag, $target, $server);
 
-    Irssi::statusbar_items_redraw('matterircd_typing');
+    Irssi::statusbar_items_redraw('matterircd_typing')
+        if _is_active_window_target($server_tag, $target);
 }
 
 # Clears the typing state for a user
 sub clear_typing {
-    my ($server_tag, $target, $nick) = @_;
+    my ($server_tag, $target, $nick, $from_timeout) = @_;
 
-    return unless (exists $typing_states{$server_tag} && exists $typing_states{$server_tag}{$target})
-               || (exists $typing_threads{$server_tag} && exists $typing_threads{$server_tag}{$target});
+    my $has_state  = exists $typing_states{$server_tag}  && exists $typing_states{$server_tag}{$target};
+    my $has_thread = exists $typing_threads{$server_tag} && exists $typing_threads{$server_tag}{$target};
+    return unless $has_state || $has_thread;
 
-    if (exists $typing_states{$server_tag}{$target}{$nick}) {
+    my $removed = $from_timeout ? 1 : 0;
+    if ($has_state && exists $typing_states{$server_tag}{$target}{$nick}) {
         Irssi::timeout_remove($typing_states{$server_tag}{$target}{$nick});
         delete $typing_states{$server_tag}{$target}{$nick};
+        $removed = 1;
     }
 
-    delete $typing_threads{$server_tag}{$target}{$nick} if exists $typing_threads{$server_tag}{$target};
+    if ($has_thread && exists $typing_threads{$server_tag}{$target}{$nick}) {
+        delete $typing_threads{$server_tag}{$target}{$nick};
+        $removed = 1;
+    }
 
-    # Clean up empty hashes
-    if (keys %{$typing_states{$server_tag}{$target}} == 0) {
-        delete $typing_states{$server_tag}{$target};
-        delete $typing_threads{$server_tag}{$target};
+    return unless $removed;
 
-        delete $typing_states{$server_tag} if keys %{$typing_states{$server_tag}} == 0;
-        delete $typing_threads{$server_tag} if keys %{$typing_threads{$server_tag}} == 0;
+    # Clean up empty hashes without autovivifying missing levels
+    if (!$has_state || keys %{$typing_states{$server_tag}{$target}} == 0) {
+        if ($has_state) {
+            delete $typing_states{$server_tag}{$target};
+            delete $typing_states{$server_tag} if keys %{$typing_states{$server_tag}} == 0;
+        }
+        if ($has_thread) {
+            delete $typing_threads{$server_tag}{$target};
+            delete $typing_threads{$server_tag} if keys %{$typing_threads{$server_tag}} == 0;
+        }
 
         _typing_window_activity_clear($server_tag, $target);
     }
 
-    Irssi::statusbar_items_redraw('matterircd_typing');
+    Irssi::statusbar_items_redraw('matterircd_typing')
+        if _is_active_window_target($server_tag, $target);
 }
 
 # Hook 1: Request capability on connect via raw socket
@@ -2694,12 +2912,12 @@ Irssi::signal_add('server connected', sub {
 Irssi::signal_add_first('server event tags', sub {
     my ($server, $data, $nick, $address, $tags) = @_;
 
+    # Fast prefix check before crossing Irssi XS in chatnet_enabled() or lowercasing $data
+    return if !defined($data) || !defined($tags) || lc(substr($data, 0, 6)) ne 'tagmsg';
+    return if index($tags, '+typing=') == -1 && index(lc($tags), '+typing=') == -1;
+
     # Restrict to configured chatnets
     return unless chatnet_enabled($server);
-
-    # Fast C-level string search: bail out immediately on non-TAGMSG traffic
-    return if !defined($data) || index(lc($data), 'tagmsg') != 0;
-    return if !defined($tags) || index(lc($tags), '+typing=') == -1;
 
     # data format: "TAGMSG #channel" or "TAGMSG my_nick"
     return unless $data =~ /^TAGMSG\s+(.+)$/i;
@@ -2707,7 +2925,7 @@ Irssi::signal_add_first('server event tags', sub {
     $target = lc($nick) if $target eq lc($server->{nick});
 
     # Parse the IRCv3 tags (case-insensitive)
-    if (defined $tags && $tags =~ /(?:^|;)\+typing=(active|paused|done)(?:;|$)/i) {
+    if ($tags =~ /(?:^|;)\+typing=(active|paused|done)(?:;|$)/i) {
         my $status = lc($1);
         my $thread_id = '';
 
@@ -2715,23 +2933,24 @@ Irssi::signal_add_first('server event tags', sub {
             $thread_id = $1;
         }
 
+        my $server_tag = $server->{tag};
         if ($status eq 'active') {
-            set_typing($server->{tag}, $target, $nick, $thread_id);
+            set_typing($server_tag, $target, $nick, $thread_id, $server);
             if ($thread_id ne '') {
-                set_typing($server->{tag}, lc("\@\@$thread_id"), $nick, $thread_id);
+                set_typing($server_tag, lc("\@\@$thread_id"), $nick, $thread_id, $server);
             }
         } else {
-            my $current_tid = ($typing_threads{$server->{tag}} && $typing_threads{$server->{tag}}{$target} ? $typing_threads{$server->{tag}}{$target}{$nick} : undef) // '';
+            my $current_tid = ($typing_threads{$server_tag} && $typing_threads{$server_tag}{$target} ? $typing_threads{$server_tag}{$target}{$nick} : undef) // '';
 
             # Only clear the channel indicator if untagged or matching the current thread
             if ($thread_id eq '' || $thread_id eq $current_tid) {
-                clear_typing($server->{tag}, $target, $nick);
+                clear_typing($server_tag, $target, $nick);
             }
 
             # Clear the dedicated thread window independently
             my $tid_to_clear = $thread_id ne '' ? $thread_id : $current_tid;
             if ($tid_to_clear ne '') {
-                clear_typing($server->{tag}, lc("\@\@$tid_to_clear"), $nick);
+                clear_typing($server_tag, lc("\@\@$tid_to_clear"), $nick);
             }
         }
     }
@@ -2743,42 +2962,14 @@ Irssi::signal_add_first('server event tags', sub {
 # Silence unknown command TAGMSG warnings without breaking signal flow
 Irssi::signal_add('default event', sub {
     my ($server, $data, $nick, $address) = @_;
-    return unless $data && chatnet_enabled($server);
 
-    # Fast C-level string search: bail out immediately on non-TAGMSG events
-    return if index(lc($data), 'tagmsg') != 0;
+    # Fast prefix check before crossing Irssi XS in chatnet_enabled() or lowercasing $data
+    return if !defined($data) || lc(substr($data, 0, 6)) ne 'tagmsg';
+    return unless chatnet_enabled($server);
 
     if ($data =~ /^TAGMSG\b/i) {
         Irssi::signal_stop();
     }
-});
-
-# Hook 3: Redraw status bar when changing windows
-Irssi::signal_add('window changed', sub {
-    Irssi::statusbar_items_redraw('matterircd_typing');
-});
-
-# Hook 4: Clean up state on disconnect
-Irssi::signal_add('server disconnected', sub {
-    my ($server) = @_;
-    my $server_tag = $server->{tag};
-
-    if (exists $typing_states{$server_tag}) {
-        # Remove all pending timeouts for this server
-        foreach my $target (keys %{$typing_states{$server_tag}}) {
-            # Clear level-1 activity for each target window before removing tracking state
-            _typing_window_activity_clear($server_tag, $target);
-
-            foreach my $nick (keys %{$typing_states{$server_tag}{$target}}) {
-                Irssi::timeout_remove($typing_states{$server_tag}{$target}{$nick});
-            }
-        }
-        delete $typing_states{$server_tag};
-        delete $typing_threads{$server_tag};
-        Irssi::statusbar_items_redraw('matterircd_typing');
-    }
-
-    delete $last_typing_sent{$server_tag};
 });
 
 Irssi::settings_add_bool('matterircd_complete', 'matterircd_send_typing', 0);
@@ -2792,7 +2983,7 @@ Irssi::signal_add('gui key pressed', sub {
     my ($key) = @_;
 
     # Check if sending typing notifications is enabled
-    return unless Irssi::settings_get_bool('matterircd_send_typing');
+    return unless $CFG_SEND_TYPING;
 
     # Filter out Alt/Meta/Escape sequences (e.g. Alt+1..9, Esc+1..9, arrows)
     if ($key == 27) {
@@ -2838,66 +3029,78 @@ Irssi::signal_add('gui key pressed', sub {
     # Ignore local/virtual channels (e.g. &messages)
     return unless $target && substr($target, 0, 1) ne '&';
     # Matrix, Slack, MSTeams, and Rocket.Chat only support per-channel/DM typing, not per-thread
-    return if $target =~ /^@@(?:\$|[0-9A-Za-z\-_\.\+\/]{43}$|[0-9a-v]{34,80}$|[0-9A-Za-z]{17}$|[0-9a-v]{16}$)/i;
+    my $target_is_thread = substr($target, 0, 2) eq '@@' ? 1 : 0;
+    return if $target_is_thread && $target =~ /^@@(?:\$|[0-9A-Za-z\-_\.\+\/]{43}\z|[0-9a-v]{34,80}\z|[0-9A-Za-z]{17}\z|[0-9a-v]{16}\z)/i;
 
     # Ignore when typing Irssi slash commands (e.g. /win 1, /join)
     my $input_line = Irssi::parse_special('$L') // '';
-    return if $key == 47 && $input_line eq '';
-    return if $input_line =~ m{^/(?!/)};
+    my $c0 = substr($input_line, 0, 1);
+    return if ($key == 47 && $input_line eq '') || ($c0 eq '/' && substr($input_line, 1, 1) ne '/');
 
-    my $char = chr($key);
-
-    # Do not leak typing when entering @, @@, or >[<N><l|w|c>]@@ prefix
-    return if ($char eq '@' || $char eq '>') && $input_line eq '';
-    return if $char eq '@' && ($input_line eq '@' || $input_line =~ /^$QUOTE_PREFIX_RE\@?$/);
-    return if ($char =~ /[1-9]/ && $input_line eq '>')
-           || ($char =~ /[0-9lLwWcC]/ && $input_line =~ /^>[1-9][0-9]*$/);
-
-    # Do not emit while entering a thread/quote ID or its trailing separator.
-    return if $input_line =~ /^(?:$QUOTE_PREFIX_RE)?@@\S*$/;
-
-    # Ignore when typing reactions (e.g. @@<id> +:+1: or @@<id> +:thumbsup:)
-    return if ($char eq '+' || $char eq '-') && ($input_line =~ /^@@\S+\s+$/ || ($target =~ /^@@/ && $input_line eq ''));
-    return if $input_line =~ /^@@\S+\s+[+-](?::|$)/;
-    return if $target =~ /^@@/ && $input_line =~ /^[+-](?::|$)/;
-
-    # Do not emit while entering >[<N><l|w|c>]@ or >[<N><l|w|c>]@@<id> after @@<thread_id>
-    return if $char eq '>' && $input_line =~ /^@@\S+\s+$/;
-    return if $char eq '@' && $input_line =~ /^@@\S+\s+$QUOTE_PREFIX_RE\@?$/;
-    return if ($char =~ /[1-9]/ && $input_line =~ /^@@\S+\s+>$/)
-           || ($char =~ /[0-9lLwWcC]/ && $input_line =~ /^@@\S+\s+>[1-9][0-9]*$/);
-    return if $input_line =~ /^@@\S+\s+$QUOTE_PREFIX_RE(?:\@|\@\@\S*)$/;
-
-    # If replying to a thread inline, retain its ID alongside the channel/DM target
     my $thread = '';
-    if ($input_line =~ /^@@/) {
-        if ($input_line =~ /^@@($THREAD_ID_PARTIAL_RE)/) {
-            my ($full_id) = msgthreadid_find($target, $1);
-            if (!$full_id && $1 =~ /^(?:$THREAD_ID_ANY_RE)$/) {
-                $full_id = $1;
+    if ($input_line eq '' || $c0 eq '@' || $c0 eq '>' || $c0 eq '+' || $c0 eq '-') {
+        my $char = chr($key);
+
+        # Do not leak typing when entering @, @@, or >[<N><l|w|c>]@@ prefix
+        return if ($char eq '@' || $char eq '>') && $input_line eq '';
+        return if $char eq '@' && ($input_line eq '@' || $input_line =~ /^$QUOTE_PREFIX_RE\@?$/);
+        return if ($char =~ /[1-9]/ && $input_line eq '>')
+               || ($char =~ /[0-9lLwWcC]/ && $input_line =~ /^>[1-9][0-9]*$/);
+
+        # Do not emit while entering a thread/quote ID or its trailing separator.
+        return if $input_line =~ /^(?:$QUOTE_PREFIX_RE)?@@\S*$/;
+
+        # Ignore when typing reactions (e.g. @@<id> +:+1: or @@<id> +:thumbsup:)
+        return if ($char eq '+' || $char eq '-') && ($input_line =~ /^@@\S+\s+$/ || ($target_is_thread && $input_line eq ''));
+        return if $input_line =~ /^@@\S+\s+[+-](?::|$)/;
+        return if $target_is_thread && $input_line =~ /^[+-](?::|$)/;
+
+        # Do not emit while entering >[<N><l|w|c>]@ or >[<N><l|w|c>]@@<id> after @@<thread_id>
+        return if $char eq '>' && $input_line =~ /^@@\S+\s+$/;
+        return if $char eq '@' && $input_line =~ /^@@\S+\s+$QUOTE_PREFIX_RE\@?$/;
+        return if ($char =~ /[1-9]/ && $input_line =~ /^@@\S+\s+>$/)
+               || ($char =~ /[0-9lLwWcC]/ && $input_line =~ /^@@\S+\s+>[1-9][0-9]*$/);
+        return if $input_line =~ /^@@\S+\s+$QUOTE_PREFIX_RE(?:\@|\@\@\S*)$/;
+
+        # If replying to a thread inline, retain its ID alongside the channel/DM target
+        if (substr($input_line, 0, 2) eq '@@') {
+            if ($input_line =~ /^@@($THREAD_ID_PARTIAL_RE)/) {
+                my $full_id = msgthreadid_find($target, $1);
+                if (!$full_id && $1 =~ $THREAD_ID_ANY_FULL_RE) {
+                    $full_id = $1;
+                }
+
+                return unless $full_id;
+
+                # Matrix ($-prefixed or bare 43-char), Slack (34-80 char), MSTeams (16-char), and Rocket.Chat (17-char) only support per-channel/DM typing, not per-thread
+                return if substr($full_id, 0, 1) eq '$' || $full_id =~ /^(?:[0-9A-Za-z\-_\.\+\/]{43}|[0-9a-v]{34,80}|[0-9A-Za-z]{17}|[0-9a-v]{16})\z/;
+
+                $thread = "\@\@${full_id}";
+            } else {
+                # Still typing or completing @@ prefix; do not broadcast to channel
+                return;
             }
-
-            return unless $full_id;
-
-            # Matrix ($-prefixed or bare 43-char), Slack (34-80 char), MSTeams (16-char), and Rocket.Chat (17-char) only support per-channel/DM typing, not per-thread
-            return if substr($full_id, 0, 1) eq '$' || $full_id =~ /^(?:[0-9A-Za-z\-_\.\+\/]{43}|[0-9a-v]{34,80}|[0-9A-Za-z]{17}|[0-9a-v]{16})$/;
-
-            $thread = "\@\@${full_id}";
-        } else {
-            # Still typing or completing @@ prefix; do not broadcast to channel
-            return;
         }
     }
 
     my $server_tag = $server->{tag};
     my $now = time();
     my $debounce_key = $thread ne '' ? "${target}/${thread}" : $target;
+    my $sent = ($last_typing_sent{$server_tag} //= {});
 
     # Only send at most once every 4 seconds per target (channel or @@thread)
-    return if exists $last_typing_sent{$server_tag}{$debounce_key}
-           && ($now - $last_typing_sent{$server_tag}{$debounce_key} < 4);
+    return if exists $sent->{$debounce_key}
+           && ($now - $sent->{$debounce_key} < 4);
 
-    $last_typing_sent{$server_tag}{$debounce_key} = $now;
+    # Lazily prune expired debounce timestamps so aborted thread replies never
+    # accumulate unboundedly across long-running sessions.
+    if (keys %$sent > 16) {
+        for my $k (keys %$sent) {
+            delete $sent->{$k} if $now - $sent->{$k} >= 4;
+        }
+    }
+
+    $sent->{$debounce_key} = $now;
 
     # Send IRCv3 TAGMSG directly over the raw connection
     if ($thread ne '') {
@@ -2912,12 +3115,14 @@ Irssi::signal_add('send text', sub {
     return unless $server && $witem;
 
     my $server_tag = $server->{tag};
+    return unless exists $last_typing_sent{$server_tag};
+
     delete $last_typing_sent{$server_tag}{$witem->{name}};
 
     # Also clear debounce timer for the thread if sending an inline reply
-    if ($line =~ /^@@($THREAD_ID_PARTIAL_RE)/) {
-        my ($full_id) = msgthreadid_find($witem->{name}, $1);
-        if (!$full_id && $1 =~ /^(?:$THREAD_ID_ANY_RE)$/) {
+    if (substr($line, 0, 2) eq '@@' && $line =~ /^@@($THREAD_ID_PARTIAL_RE)/) {
+        my $full_id = msgthreadid_find($witem->{name}, $1);
+        if (!$full_id && $1 =~ $THREAD_ID_ANY_FULL_RE) {
             $full_id = $1;
         }
 
@@ -2961,11 +3166,11 @@ sub sb_matterircd_private {
 
     # Channels (check internal memory, then fallback hash)
     if ($win_type eq 'CHANNEL') {
-        my $target        = lc($window->{active}->{name});
-        my $chanrec       = $server->channel_find($window->{active}->{name});
-        my $internal_mode = ($chanrec && defined $chanrec->{mode}) ? $chanrec->{mode} : "";
+        my $active        = $window->{active};
+        my $internal_mode = defined($active->{mode}) ? $active->{mode} : "";
 
-        if ($internal_mode =~ /[sp]/i || $matterircd_priv_chans{$server->{tag}}{$target}) {
+        if ($internal_mode =~ /[sp]/i
+            || (exists $matterircd_priv_chans{$server->{tag}} && $matterircd_priv_chans{$server->{tag}}{lc($active->{name})})) {
             return $item->default_handler($get_size_only, '{sb 🔒}', '', 1);
         }
     }
@@ -2994,7 +3199,7 @@ sub request_channel_mode {
     my $internal_mode = defined $channel->{mode} ? $channel->{mode} : "";
 
     # Only query if Irssi has no mode AND we haven't already recorded this channel's state
-    if ($internal_mode eq "" && !exists $matterircd_priv_chans{$server->{tag}}{$target}) {
+    if ($internal_mode eq "" && !(exists $matterircd_priv_chans{$server->{tag}} && exists $matterircd_priv_chans{$server->{tag}}{$target})) {
         $server->send_raw("MODE " . $channel->{name});
     }
 }
@@ -3013,19 +3218,26 @@ Irssi::signal_add('event 324', sub {
 
     $modes = "" unless defined $modes;
 
+    my $lc_channel = lc($channel);
     # Store 1 for private, 0 for public (maintains the key in the hash)
     if ($modes =~ /[sp]/i) {
-        $matterircd_priv_chans{$server->{tag}}{lc($channel)} = 1;
+        $matterircd_priv_chans{$server->{tag}}{$lc_channel} = 1;
     } else {
-        $matterircd_priv_chans{$server->{tag}}{lc($channel)} = 0;
+        $matterircd_priv_chans{$server->{tag}}{$lc_channel} = 0;
     }
 
-    Irssi::statusbar_items_redraw('matterircd_private');
+    Irssi::statusbar_items_redraw('matterircd_private')
+        if _is_active_window_target($server->{tag}, $lc_channel);
 });
 
-# UI refresh hooks
-Irssi::signal_add('window item changed', sub { Irssi::statusbar_items_redraw('matterircd_private'); });
-Irssi::signal_add('window changed', sub { Irssi::statusbar_items_redraw('matterircd_private'); });
+Irssi::signal_add('channel destroyed', sub {
+    my ($channel) = @_;
+    return unless $channel && $channel->{server};
+    my $tag = $channel->{server}{tag};
+    return unless defined $tag && exists $matterircd_priv_chans{$tag};
+    delete $matterircd_priv_chans{$tag}{lc($channel->{name})};
+    delete $matterircd_priv_chans{$tag} unless keys %{$matterircd_priv_chans{$tag}};
+});
 
 # Redraw if a channel's modes change while we are looking at it
 Irssi::signal_add('channel mode changed', sub {
@@ -3071,8 +3283,8 @@ sub get_cached_dm_topic {
     my $tag = lc($server->{tag} // '');
     my $net = lc($server->{chatnet} // '');
 
-    return $DM_TOPIC_CACHE{$tag}{$t} if $tag ne '' && exists $DM_TOPIC_CACHE{$tag}{$t};
-    return $DM_TOPIC_CACHE{$net}{$t} if $net ne '' && exists $DM_TOPIC_CACHE{$net}{$t};
+    return $DM_TOPIC_CACHE{$tag}{$t} if $tag ne '' && exists $DM_TOPIC_CACHE{$tag} && exists $DM_TOPIC_CACHE{$tag}{$t};
+    return $DM_TOPIC_CACHE{$net}{$t} if $net ne '' && exists $DM_TOPIC_CACHE{$net} && exists $DM_TOPIC_CACHE{$net}{$t};
 
     return '';
 }
@@ -3084,9 +3296,25 @@ sub set_cached_dm_topic {
     my $t   = lc($target);
     my $tag = lc($server->{tag} // '');
     my $net = lc($server->{chatnet} // '');
+    my $changed = 0;
 
-    $DM_TOPIC_CACHE{$tag}{$t} = $topic if $tag ne '';
-    $DM_TOPIC_CACHE{$net}{$t} = $topic if $net ne '';
+    for my $scope ($tag, ($net ne $tag ? $net : ())) {
+        next if $scope eq '';
+        if (!defined($topic) || $topic eq '') {
+            if (exists $DM_TOPIC_CACHE{$scope} && exists $DM_TOPIC_CACHE{$scope}{$t}) {
+                delete $DM_TOPIC_CACHE{$scope}{$t};
+                delete $DM_TOPIC_CACHE{$scope} unless keys %{$DM_TOPIC_CACHE{$scope}};
+                $changed = 1;
+            }
+        } else {
+            if (!exists $DM_TOPIC_CACHE{$scope} || !defined($DM_TOPIC_CACHE{$scope}{$t}) || $DM_TOPIC_CACHE{$scope}{$t} ne $topic) {
+                $DM_TOPIC_CACHE{$scope}{$t} = $topic;
+                $changed = 1;
+            }
+        }
+    }
+
+    $CACHE_DIRTY = 1 if $changed;
 }
 
 Irssi::statusbar_item_register('matterircd_dm_topic', '$0', 'sb_matterircd_dm_topic');
@@ -3108,7 +3336,7 @@ sub sb_matterircd_dm_topic {
         if (length($topic)) {
             $topic = hex_to_ansi($topic);
             $topic = strikethrough_to_ansi($topic);
-            $topic =~ s/%/%%/g;
+            $topic =~ s/%/%%/g if index($topic, '%') != -1;
             # Prepend a leading space to separate from the window/server info
             return $item->default_handler($get_size_only, " $topic", '', 1);
         }
@@ -3129,17 +3357,15 @@ sub cmd_matterircd_complete_dm_topic_dump {
 }
 Irssi::command_bind('matterircd_complete_dm_topic_dump', 'cmd_matterircd_complete_dm_topic_dump');
 
-sub check_action_topic_change {
-    my ($server, $msg, $nick, $address, $target) = @_;
+sub _check_action_topic_change {
+    my ($server, $msg, $nick, $target) = @_;
 
-    return unless chatnet_enabled($server);
-    return unless defined $msg && defined $target;
-
-    return if substr($target, 0, 1) eq '#';
+    my $c0 = lc(substr($msg, 0, 1));
+    return if $c0 ne 'u' && $c0 ne 'c' && $c0 ne 'r';
 
     my $topic = undef;
 
-    if ($msg =~ /^updated (?:the )?(?:channel )?(?:topic|header) (?:from: .*? )?to:\s*(.*)$/si) {
+    if ($c0 eq 'u' && $msg =~ /^updated (?:the )?(?:channel )?(?:topic|header) (?:from: .*? )?to:\s*(.*)$/si) {
         $topic = $1;
     } elsif ($msg =~ /^(?:cleared|removed) (?:the )?(?:channel )?(?:topic|header)/si) {
         $topic = '';
@@ -3150,12 +3376,10 @@ sub check_action_topic_change {
         my $target_key = (lc($target) eq lc($my_nick)) ? lc($nick) : lc($target);
 
         set_cached_dm_topic($server, $target_key, $topic);
-        Irssi::statusbar_items_redraw('matterircd_dm_topic');
+        Irssi::statusbar_items_redraw('matterircd_dm_topic')
+            if _is_active_window_target($server->{tag}, $target_key);
     }
 }
-Irssi::signal_add('message irc action', 'check_action_topic_change');
-Irssi::signal_add('message irc notice', 'check_action_topic_change');
-Irssi::signal_add('message private',    'check_action_topic_change');
 
 Irssi::signal_add_first('message topic', sub {
     my ($server, $channel, $topic, $nick, $address) = @_;
@@ -3163,11 +3387,17 @@ Irssi::signal_add_first('message topic', sub {
     return unless chatnet_enabled($server);
     return unless defined $topic;
 
-    my $orig_topic = $topic;
-    $topic = hex_to_ansi($topic);
-    $topic = strikethrough_to_ansi($topic);
+    my $changed = 0;
+    if (index($topic, "\x04") != -1) {
+        $topic = hex_to_ansi($topic);
+        $changed = 1;
+    }
+    if (index($topic, "\x1e") != -1) {
+        $topic = strikethrough_to_ansi($topic);
+        $changed = 1;
+    }
 
-    Irssi::signal_continue($server, $channel, $topic, $nick, $address) if $topic ne $orig_topic;
+    Irssi::signal_continue($server, $channel, $topic, $nick, $address) if $changed;
 });
 
 Irssi::signal_add('event topic', sub {
@@ -3191,7 +3421,8 @@ Irssi::signal_add('event topic', sub {
     my $target_key = (lc($target) eq lc($my_nick)) ? lc($nick) : lc($target);
 
     set_cached_dm_topic($server, $target_key, $topic);
-    Irssi::statusbar_items_redraw('matterircd_dm_topic');
+    Irssi::statusbar_items_redraw('matterircd_dm_topic')
+        if _is_active_window_target($server->{tag}, $target_key);
 });
 
 Irssi::signal_add('event 332', sub {
@@ -3208,12 +3439,11 @@ Irssi::signal_add('event 332', sub {
     my $target_key = (lc($target) eq lc($my_nick)) ? lc($me) : lc($target);
 
     set_cached_dm_topic($server, $target_key, $topic);
-    Irssi::statusbar_items_redraw('matterircd_dm_topic');
+    Irssi::statusbar_items_redraw('matterircd_dm_topic')
+        if _is_active_window_target($server->{tag}, $target_key);
 });
 
-Irssi::signal_add('window item changed', sub { Irssi::statusbar_items_redraw('matterircd_dm_topic'); });
-Irssi::signal_add('window changed',      sub { Irssi::statusbar_items_redraw('matterircd_dm_topic'); });
-Irssi::signal_add('query created',       sub { Irssi::statusbar_items_redraw('matterircd_dm_topic'); });
+Irssi::signal_add('query created', sub { Irssi::statusbar_items_redraw('matterircd_dm_topic'); });
 
 
 #==============================================================================
@@ -3225,6 +3455,7 @@ our %active_whois_timers;
 our $in_whois_print = 0;
 
 sub clear_active_whois {
+    return unless %active_whois || %active_whois_timers;
     my ($server) = @_;
     return unless $server;
 
@@ -3250,17 +3481,21 @@ our %whois_supported_keys = (
 sub sig_server_event_whois {
     my ($server, $raw_data, $sender_nick, $sender_address) = @_;
 
-    return unless chatnet_enabled($server);
     return unless defined $raw_data;
 
-    my ($numeric, $data) = split(/\s+/, $raw_data, 2);
-    if (!defined $numeric || ($numeric ne '320' && $numeric ne '335')) {
+    my $p = substr($raw_data, 0, 4);
+    if ($p ne '320 ' && $p ne '335 ') {
         # Any subsequent IRC event (e.g. 318 End of WHOIS, 301 RPL_AWAY) immediately
         # purges unprinted captures so redirected/swallowed numerics never match later lines.
-        clear_active_whois($server);
+        clear_active_whois($server) if %active_whois || %active_whois_timers;
         return;
     }
-    return unless defined $data;
+
+    return unless chatnet_enabled($server);
+
+    my $numeric = substr($raw_data, 0, 3);
+    my $data    = substr($raw_data, 4);
+    return unless length($data);
 
     # Strip raw trailing CR/LF
     $data =~ tr/\r\n//d;
@@ -3328,13 +3563,12 @@ Irssi::signal_add_first('server event', \&sig_server_event_whois);
 # Clear unmatched state at the end of raw incoming line dispatch (after irc_parse_incoming_line
 # and server event dispatch complete) without registering 'event 320'/'event 335' handlers
 # that would suppress Irssi's 'default event' fallback on unredirected /quote WHOIS replies.
-Irssi::signal_add_last('server incoming',   sub { clear_active_whois($_[0]); });
-Irssi::signal_add('server disconnected',    sub { clear_active_whois($_[0]); });
+Irssi::signal_add_last('server incoming', sub { clear_active_whois($_[0]) if %active_whois || %active_whois_timers; });
 
 sub sig_print_text_whois_special {
+    return unless %active_whois && !$in_whois_print;
     my ($text_dest, $text, $stripped) = @_;
 
-    return if $in_whois_print;
     return unless $text_dest->{level} & Irssi::MSGLEVEL_CRAP();
 
     my $server = $text_dest->{server};
@@ -3400,11 +3634,10 @@ sub array_splice_values {
 
 sub setup_colors {
     # Skip internal color setup when internal thread coloring is disabled
-    return unless Irssi::settings_get_bool('matterircd_complete_thread_id_colors');
+    return unless $CFG_THREAD_ID_COLORS;
 
     # Skip colors setup if we're using a fixed color
-    my $fixed_color = Irssi::settings_get_int('matterircd_complete_thread_id_color');
-    return if $fixed_color ne -1;
+    return if $CFG_THREAD_ID_COLOR != -1;
 
     my $allowed_colors = uc Irssi::settings_get_str('matterircd_complete_thread_id_allowed_colors');
     my $unwanted_colors = uc Irssi::settings_get_str('matterircd_complete_thread_id_unwanted_colors');
@@ -3473,22 +3706,19 @@ sub setup_colors {
     Irssi::print("[matterircd_complete] You can check colors in use with /matterircd_complete_thread_id_get_colors");
     @thread_id_selected_colors = @colors;
 }
-Irssi::signal_add('setup changed', 'setup_colors');
-Irssi::signal_add('setup reread', 'setup_colors');
 
 sub cmd_matterircd_complete_thread_id_get_colors {
     my ($data, $server, $wi) = @_;
 
-    if (!Irssi::settings_get_bool('matterircd_complete_thread_id_colors')) {
+    if (!$CFG_THREAD_ID_COLORS) {
         _wi_print($wi, "Internal thread colors are disabled (matterircd_complete_thread_id_colors is OFF); using server-sent colors from matterircd when available");
         return;
     }
 
     # Display a warning if we're using a fixed color
-    my $fixed_color = Irssi::settings_get_int('matterircd_complete_thread_id_color');
-    if ($fixed_color ne -1) {
+    if ($CFG_THREAD_ID_COLOR != -1) {
         _wi_print($wi, "Thread_id_color is not set to -1");
-        _wi_print($wi, "Threads will always take \x03${fixed_color}this color\x0f");
+        _wi_print($wi, "Threads will always take \x03${CFG_THREAD_ID_COLOR}this color\x0f");
         return;
     }
 
@@ -3640,8 +3870,8 @@ sub save_cache {
             $active{$_} = 1 for @{$list};
         }
         my @pairs = map { "$_=$srv_colors->{$_}" }
-            grep { exists $active{$_} && defined $srv_colors->{$_} && $srv_colors->{$_} =~ /^\d{2}$/ }
-            sort keys %{$srv_colors};
+            sort grep { exists $active{$_} && defined $srv_colors->{$_} && $srv_colors->{$_} =~ /^\d{2}\z/ }
+            keys %{$srv_colors};
         if (@pairs) {
             print($fh "THREADCOLOR ${channel} " . join(',', @pairs) . "\n");
         }
@@ -3673,6 +3903,8 @@ sub save_cache {
         return save_cache_error($err);
     }
 
+    $CACHE_DIRTY = 0;
+
     # eq "" so show stats on /matterircd_complete_cache_save command.
     if ($output_stats eq "true" || $output_stats eq "") {
         stats_show();
@@ -3681,7 +3913,7 @@ sub save_cache {
 Irssi::command_bind('matterircd_complete_cache_save', 'save_cache');
 
 sub load_cache {
-    open(FH, '<', $CACHE_FILE) or return;
+    open(my $fh, '<', $CACHE_FILE) or return;
 
     my %cache = (
         'MSGTHREADID' => \%MSGTHREADID_CACHE,
@@ -3691,7 +3923,7 @@ sub load_cache {
         );
 
     my $total = 0;
-    while(<FH>) {
+    while (<$fh>) {
         chomp;
         if (/^THREADCOLOR\s+(\S+)\s+(\S+)$/) {
             my ($channel, $entries) = ($1, $2);
@@ -3720,11 +3952,16 @@ sub load_cache {
                     $MSGTHREADID_LAST_NICK{$channel}{$item} = $1;
                 }
             }
+        } elsif ($key eq 'REPLIED') {
+            my %seen;
+            @d = grep { !$seen{$_}++ } @d;
+            $REPLIED_SET{$channel} = \%seen;
         }
         $cache{$key}->{$channel} = \@d;
         $total += scalar(@d);
     }
-    close(FH);
+    close($fh);
+    $CACHE_DIRTY = 0;
 
     Irssi::print("[matterircd_complete] \x03%GLoaded total of ${total} entries from disk cache…");
 }
@@ -3740,7 +3977,7 @@ my $autosave_tag;
 # so an interval saved as 0 is still reported as disabled on startup.
 my $autosave_msecs = -1;
 sub autosave_cache {
-    return if $exited;
+    return if $exited || !$CACHE_DIRTY;
 
     my $output_stats = Irssi::settings_get_bool('matterircd_complete_stats_output') ? "true" : "false";
     save_cache($output_stats);
@@ -3775,8 +4012,33 @@ sub setup_autosave {
     my $every = ($minutes == 1) ? "minute" : "${minutes} minutes";
     Irssi::print("[matterircd_complete] Autosaving cache to disk every ${every}");
 }
-Irssi::signal_add('setup changed', 'setup_autosave');
-Irssi::signal_add('setup reread', 'setup_autosave');
+
+sub refresh_settings {
+    $CFG_OVERRIDE_REPLY_PREFIX     = Irssi::settings_get_str('matterircd_complete_override_reply_prefix') // '';
+    $CFG_THREAD_ID_COLORS          = Irssi::settings_get_bool('matterircd_complete_thread_id_colors');
+    $CFG_THREAD_ID_COLOR           = Irssi::settings_get_int('matterircd_complete_thread_id_color');
+    $CFG_THREAD_ID_ALLOW_BOLD      = Irssi::settings_get_bool('matterircd_complete_thread_id_allow_bold');
+    $CFG_THREAD_ID_ALLOW_ITALIC    = Irssi::settings_get_bool('matterircd_complete_thread_id_allow_italic');
+    $CFG_THREAD_ID_ALLOW_UNDERLINE = Irssi::settings_get_bool('matterircd_complete_thread_id_allow_underline');
+    $CFG_SHORTEN_LEN               = Irssi::settings_get_int('matterircd_complete_shorten_message_thread_id');
+    $CFG_THREAD_ID_MIN             = Irssi::settings_get_int('matterircd_complete_message_thread_id_min');
+    $CFG_HIDE_PREFIX               = Irssi::settings_get_bool('matterircd_complete_shorten_message_thread_id_hide_prefix');
+    $CFG_MSGTHREADID_CACHE_SIZE    = Irssi::settings_get_int('matterircd_complete_message_thread_id_cache_size');
+    $CFG_NICK_CACHE_SIZE           = Irssi::settings_get_int('matterircd_complete_nick_cache_size');
+    $CFG_REPLIED_CACHE_SIZE        = Irssi::settings_get_int('matterircd_complete_replied_cache_size');
+    $CFG_ADD_NICK_REPLIED          = Irssi::settings_get_bool('matterircd_complete_add_nick_replied');
+    $CFG_REPLY_AT_START            = Irssi::settings_get_bool('matterircd_complete_reply_msg_thread_id_at_start');
+    $CFG_REACTIONS_CACHE_SIZE      = Irssi::settings_get_int('matterircd_complete_reactions_cache_size');
+    $CFG_SEND_TYPING               = Irssi::settings_get_bool('matterircd_send_typing');
+    $CFG_TYPING_WINDOW_ACTIVITY    = Irssi::settings_get_bool('matterircd_complete_typing_window_activity');
+    $CFG_LIVE_PREVIEW_HIDE_NICK    = Irssi::settings_get_bool('matterircd_complete_live_thread_preview_hide_nick');
+    $CFG_COLORS_ANSI_24BIT         = Irssi::settings_get_bool('colors_ansi_24bit');
+
+    $CFG_FIXED_COLOR_IRC = ($CFG_THREAD_ID_COLOR != -1) ? sprintf("\x03%02d", $CFG_THREAD_ID_COLOR) : '';
+    $CFG_FIXED_COLOR_FMT = ($CFG_THREAD_ID_COLOR != -1) ? (mirc_color_to_format($CFG_THREAD_ID_COLOR) || '%n') : '';
+
+    rebuild_reply_prefix_regexes();
+}
 
 sub typing_cleanup_all {
     foreach my $server_tag (keys %typing_states) {
@@ -3792,21 +4054,84 @@ sub typing_cleanup_all {
     %typing_window_activity_promoted = ();
 }
 
-Irssi::signal_add('setup changed', sub {
+sub on_setup_changed {
     $CHATNETS_RAW            = undef;
+    %CHATNET_BY_TAG          = ();
     $NICK_IGNORE_RAW         = undef;
     $CHANNEL_DONT_IGNORE_RAW = undef;
     $REACTIONS_DEFAULT_RAW   = undef;
-});
-Irssi::signal_add('setup reread', sub {
-    $CHATNETS_RAW            = undef;
-    $NICK_IGNORE_RAW         = undef;
-    $CHANNEL_DONT_IGNORE_RAW = undef;
-    $REACTIONS_DEFAULT_RAW   = undef;
-});
+    $last_preview_key        = undef;
+
+    refresh_settings();
+    setup_colors();
+    rebuild_thread_color_tables();
+    setup_autosave();
+}
+Irssi::signal_add('setup changed', 'on_setup_changed');
+Irssi::signal_add('setup reread',  'on_setup_changed');
+
+sub on_window_changed {
+    $MSGTHREADID_CACHE_SEARCH_ENABLED = 0;
+    @MSGTHREADID_CACHE_COMBINED       = ();
+    $MSGTHREADID_CACHE_INDEX          = 0;
+
+    $NICKNAMES_CACHE_SEARCH_ENABLED   = 0;
+    @NICKNAMES_CACHE_SEARCH           = ();
+    $NICKNAMES_CACHE_INDEX            = 0;
+
+    $last_preview_key = undef;
+    queue_thread_preview();
+    Irssi::statusbar_items_redraw('matterircd_typing');
+    Irssi::statusbar_items_redraw('matterircd_private');
+    Irssi::statusbar_items_redraw('matterircd_dm_topic');
+}
+Irssi::signal_add('window changed', 'on_window_changed');
+
+sub on_window_item_changed {
+    $last_preview_key = undef;
+    queue_thread_preview();
+    Irssi::statusbar_items_redraw('matterircd_typing');
+    Irssi::statusbar_items_redraw('matterircd_private');
+    Irssi::statusbar_items_redraw('matterircd_dm_topic');
+}
+Irssi::signal_add('window item changed', 'on_window_item_changed');
+
+sub on_server_disconnected {
+    my ($server) = @_;
+    return unless $server;
+    my $server_tag = $server->{tag};
+
+    if (defined $server_tag) {
+        if (exists $typing_states{$server_tag}) {
+            # Remove all pending timeouts for this server
+            foreach my $target (keys %{$typing_states{$server_tag}}) {
+                # Clear level-1 activity for each target window before removing tracking state
+                _typing_window_activity_clear($server_tag, $target);
+
+                foreach my $nick (keys %{$typing_states{$server_tag}{$target}}) {
+                    Irssi::timeout_remove($typing_states{$server_tag}{$target}{$nick});
+                }
+            }
+            delete $typing_states{$server_tag};
+            delete $typing_threads{$server_tag};
+            Irssi::statusbar_items_redraw('matterircd_typing');
+        }
+
+        delete $last_typing_sent{$server_tag};
+        delete $matterircd_priv_chans{$server_tag};
+        delete $CHATNET_BY_TAG{$server_tag};
+    }
+
+    clear_active_whois($server);
+}
+Irssi::signal_add('server disconnected', 'on_server_disconnected');
 
 sub UNLOAD {
     return if $exited;
+    if (defined $preview_tag) {
+        Irssi::timeout_remove($preview_tag);
+        $preview_tag = undef;
+    }
     typing_cleanup_all();
     exit_save();
 
@@ -3819,12 +4144,18 @@ sub UNLOAD {
 
 sub exit_save {
     $exited = 1;
+    if (defined $preview_tag) {
+        Irssi::timeout_remove($preview_tag);
+        $preview_tag = undef;
+    }
     autosave_stop();
     save_cache("true")
 }
 Irssi::signal_add('gui exit', 'exit_save');
 
 # Set up on load!
+refresh_settings();
 setup_colors();
+rebuild_thread_color_tables();
 load_cache();
 setup_autosave();
