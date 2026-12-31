@@ -994,6 +994,7 @@ Irssi::command_bind('matterircd_complete_scrollback', 'cmd_matterircd_complete_s
 Irssi::settings_add_int('matterircd_complete', 'matterircd_complete_message_thread_id_recent_timeout', 45);
 
 my $MSGTHREADID_CACHE_SEARCH_ENABLED = 0;
+my $MSGTHREADID_CACHE_SEARCH_TARGET = '';
 my %MSGTHREADID_CACHE_SEARCH_RECENT;
 my %MSGTHREADID_CACHE_SEARCH_RECENT_TIME;
 my @MSGTHREADID_CACHE_COMBINED;
@@ -1007,7 +1008,7 @@ sub cmd_message_thread_id_search {
     return unless exists($MSGTHREADID_CACHE{$wi->{name}});
 
     # Use frozen snapshot on the first cmd_message_thread_id_search call.
-    if (! $MSGTHREADID_CACHE_SEARCH_ENABLED) {
+    if (!$MSGTHREADID_CACHE_SEARCH_ENABLED || $MSGTHREADID_CACHE_SEARCH_TARGET ne $wi->{name}) {
         @MSGTHREADID_CACHE_COMBINED = @{$MSGTHREADID_CACHE{$wi->{name}}};
 
         # Prioritize the thread we replied to if within the expiration timeout.
@@ -1026,6 +1027,7 @@ sub cmd_message_thread_id_search {
         return unless scalar @MSGTHREADID_CACHE_COMBINED;
 
         $MSGTHREADID_CACHE_SEARCH_ENABLED = 1;
+        $MSGTHREADID_CACHE_SEARCH_TARGET = $wi->{name};
         $MSGTHREADID_CACHE_INDEX = 0;
     }
 
@@ -1637,6 +1639,7 @@ sub signal_message_own_msgthreadid {
                     $MSGTHREADID_CACHE_INDEX = 0;
                     stats_increment(\$MSGTHREADID_CACHE_STATS);
                     $CACHE_DIRTY = 1;
+                    $last_preview_key = undef if defined $last_preview_key;
                 }
             }
 
@@ -1645,6 +1648,7 @@ sub signal_message_own_msgthreadid {
                 $MSGTHREADID_CACHE_INDEX = 0;
                 stats_increment(\$MSGTHREADID_MOST_RECENT_CACHE_STATS);
                 $CACHE_DIRTY = 1;
+                $last_preview_key = undef if defined $last_preview_key;
             }
         }
     }
@@ -1665,6 +1669,7 @@ sub signal_message_own_msgthreadid {
                 $MSGTHREADID_CACHE_INDEX = 0;
                 stats_increment(\$MSGTHREADID_MOST_RECENT_CACHE_STATS);
                 $CACHE_DIRTY = 1;
+                $last_preview_key = undef if defined $last_preview_key;
             }
         }
     }
@@ -1814,6 +1819,8 @@ sub queue_thread_preview {
 sub signal_gui_key_pressed_preview {
     my ($key) = @_;
 
+    return unless chatnet_enabled(Irssi::active_server());
+
     # Avoid scheduling a 10ms timer on every keystroke during normal typing.
     if ($current_thread_preview eq '' && $current_thread_preview_full eq ''
         && $key >= 32 && $key <= 126 && $key != 64 && $key != 62) {
@@ -1821,7 +1828,9 @@ sub signal_gui_key_pressed_preview {
         return if $c0 ne '@' && $c0 ne '>';
     }
 
-    queue_thread_preview();
+    Irssi::timeout_remove($preview_tag) if $preview_tag;
+    # 10ms delay allows Irssi's input buffer to update after the keystroke
+    $preview_tag = Irssi::timeout_add_once(10, \&update_thread_preview, undef);
 }
 
 sub thread_color_format {
@@ -2160,7 +2169,7 @@ sub signal_message_own_public_nicks {
     # We want to make sure that the nick or user is still online and
     # in the channel.
     my $wi = $server->window_item_find($target);
-    return unless defined $wi;
+    return unless defined $wi && $wi->{type} eq 'CHANNEL';
 
     my $cur = $wi->nick_find($mention);
     if ($cur && $cur->{nick} eq $mention) {
@@ -2173,6 +2182,7 @@ Irssi::signal_add_last('message own_public', 'signal_message_own_public_nicks');
 
 my @NICKNAMES_CACHE_SEARCH;
 my $NICKNAMES_CACHE_SEARCH_ENABLED = 0;
+my $NICKNAMES_CACHE_SEARCH_TARGET = '';
 my $NICKNAMES_CACHE_INDEX = 0;
 sub cmd_nicknames_search {
     my ($data, $server, $wi) = @_;
@@ -2182,7 +2192,7 @@ sub cmd_nicknames_search {
 
     # Use a frozen snapshot while cycling with Ctrl+F instead of rebuilding and
     # sorting the full channel nicklist on every keypress.
-    if (!$NICKNAMES_CACHE_SEARCH_ENABLED) {
+    if (!$NICKNAMES_CACHE_SEARCH_ENABLED || $NICKNAMES_CACHE_SEARCH_TARGET ne $wi->{name}) {
         my $own_nick = $wi->{ownnick}->{nick};
 
         @NICKNAMES_CACHE_SEARCH = ();
@@ -2219,6 +2229,7 @@ sub cmd_nicknames_search {
 
         return unless @NICKNAMES_CACHE_SEARCH;
         $NICKNAMES_CACHE_SEARCH_ENABLED = 1;
+        $NICKNAMES_CACHE_SEARCH_TARGET = $wi->{name};
         $NICKNAMES_CACHE_INDEX = 0;
     }
 
@@ -2525,12 +2536,14 @@ sub _handle_incoming_message {
     return unless chatnet_enabled($server);
 
     my $server_tag = $server->{tag};
-    if (%typing_states && exists $typing_states{$server_tag}) {
-        my $typing_target = $is_public_or_act ? lc($target) : lc($nick);
-        clear_typing($server_tag, $typing_target, $nick);
+    my $has_typing = (%typing_states && defined $server_tag && exists $typing_states{$server_tag}) ? 1 : 0;
+    if ($has_typing) {
+        my $typing_target = $is_public_or_act ? $target : $nick;
+        clear_typing($server_tag, lc($typing_target), $nick)
+            if defined $typing_target && defined $nick;
     }
 
-    if ($is_public_or_act && $CFG_NICK_CACHE_SIZE && !nick_ignored($nick)) {
+    if ($is_public_or_act && $CFG_NICK_CACHE_SIZE && defined $target && defined $nick && !nick_ignored($nick)) {
         if (cache_store(\@{$NICKNAMES_CACHE{$target}}, $nick, $CFG_NICK_CACHE_SIZE)) {
             stats_increment(\$NICKNAMES_CACHE_STATS);
         }
@@ -2540,14 +2553,18 @@ sub _handle_incoming_message {
         _check_action_topic_change($server, $msg, $nick, $target);
     }
 
-    return if index($msg, '[') == -1;
+    return if !defined($msg) || index($msg, '[') == -1;
+
+    my $need_parse = $CFG_MSGTHREADID_CACHE_SIZE
+        || ($is_public_or_act && (($CFG_ADD_NICK_REPLIED && $CFG_REPLIED_CACHE_SIZE) || $has_typing));
+    return unless $need_parse;
 
     my ($msgid, $msgpostid, $srv_thread_color, $srv_post_color, $thread_is_short, $post_is_short, $is_legacy_arrow)
         = _parse_msgthreadid($msg);
     return unless defined $msgid;
 
     # If this message is a reply to a thread, also clear the dedicated @@thread window
-    if ($is_public_or_act && !$is_legacy_arrow && %typing_states && exists $typing_states{$server_tag}) {
+    if ($is_public_or_act && !$is_legacy_arrow && $has_typing && defined $nick) {
         clear_typing($server_tag, "\@\@".lc($msgid), $nick);
     }
 
@@ -2556,7 +2573,7 @@ sub _handle_incoming_message {
         $srv_thread_color, $srv_post_color, $thread_is_short, $post_is_short
     );
 
-    if ($is_public_or_act && !$is_legacy_arrow && $CFG_ADD_NICK_REPLIED && $CFG_REPLIED_CACHE_SIZE) {
+    if ($is_public_or_act && !$is_legacy_arrow && $CFG_ADD_NICK_REPLIED && $CFG_REPLIED_CACHE_SIZE && defined $target && defined $nick) {
         if ($nick eq $server->{nick}) {
             replied_cache_store($target, $msgid, $CFG_REPLIED_CACHE_SIZE);
         } elsif ($REPLIED_SET{$target} && exists $REPLIED_SET{$target}{$msgid}) {
@@ -2701,10 +2718,13 @@ Irssi::statusbar_item_register('matterircd_typing', '$0', 'sb_matterircd_typing'
 
 sub _is_active_window_target {
     my ($server_tag, $lc_target) = @_;
+    return 0 unless defined $server_tag && defined $lc_target;
     my $win = Irssi::active_win();
     return 0 unless $win && $win->{active_server} && $win->{active};
-    return ($win->{active_server}{tag} eq $server_tag
-        && lc($win->{active}{name}) eq $lc_target) ? 1 : 0;
+    my $win_tag  = $win->{active_server}{tag};
+    my $win_name = $win->{active}{name};
+    return (defined $win_tag && $win_tag eq $server_tag
+        && defined $win_name && lc($win_name) eq $lc_target) ? 1 : 0;
 }
 
 # Renders the status bar item dynamically
@@ -2767,6 +2787,8 @@ our %typing_window_activity_promoted;
 sub _typing_window_activity_set {
     my ($server_tag, $target, $server) = @_;
     return unless $CFG_TYPING_WINDOW_ACTIVITY;
+    return if exists $typing_window_activity_promoted{$server_tag}
+           && $typing_window_activity_promoted{$server_tag}{$target};
 
     $server //= Irssi::server_find_tag($server_tag);
     return unless $server;
@@ -4070,15 +4092,20 @@ sub on_setup_changed {
 Irssi::signal_add('setup changed', 'on_setup_changed');
 Irssi::signal_add('setup reread',  'on_setup_changed');
 
-sub on_window_changed {
+sub _reset_search_snapshots {
     $MSGTHREADID_CACHE_SEARCH_ENABLED = 0;
+    $MSGTHREADID_CACHE_SEARCH_TARGET  = '';
     @MSGTHREADID_CACHE_COMBINED       = ();
     $MSGTHREADID_CACHE_INDEX          = 0;
 
     $NICKNAMES_CACHE_SEARCH_ENABLED   = 0;
+    $NICKNAMES_CACHE_SEARCH_TARGET    = '';
     @NICKNAMES_CACHE_SEARCH           = ();
     $NICKNAMES_CACHE_INDEX            = 0;
+}
 
+sub on_window_changed {
+    _reset_search_snapshots();
     $last_preview_key = undef;
     queue_thread_preview();
     Irssi::statusbar_items_redraw('matterircd_typing');
@@ -4088,6 +4115,7 @@ sub on_window_changed {
 Irssi::signal_add('window changed', 'on_window_changed');
 
 sub on_window_item_changed {
+    _reset_search_snapshots();
     $last_preview_key = undef;
     queue_thread_preview();
     Irssi::statusbar_items_redraw('matterircd_typing');
